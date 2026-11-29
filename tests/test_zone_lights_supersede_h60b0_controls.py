@@ -12,11 +12,27 @@ import pytest
 
 from custom_components.govee import number as number_mod
 from custom_components.govee import select as select_mod
+from custom_components.govee import zone_state
 from custom_components.govee.const import CONF_ENABLE_ZONE_LIGHTS
+from custom_components.govee.models import GoveeCapability, GoveeDevice
+from custom_components.govee.models.device import CAPABILITY_ON_OFF, CAPABILITY_TOGGLE, DEVICE_TYPE_LIGHT, INSTANCE_POWER
 from custom_components.govee.zone_state import light_mode_select_suppressed, ripple_flow_number_suppressed
-from tests.test_h60b0_light_mode import _device
 
 ZONES_ON = {CONF_ENABLE_ZONE_LIGHTS: True}
+H60B0_TOGGLES = ("bottomLightToggle", "rippleLightToggle", "sideLightToggle")
+
+
+def _device(sku: str = "H60B0", toggles: tuple[str, ...] = H60B0_TOGGLES) -> GoveeDevice:
+    return GoveeDevice(
+        device_id="AA:BB:CC:DD:EE:FF:60:B0",
+        sku=sku,
+        name="Floor lamp",
+        device_type=DEVICE_TYPE_LIGHT,
+        capabilities=(
+            GoveeCapability(type=CAPABILITY_ON_OFF, instance=INSTANCE_POWER, parameters={}),
+            *(GoveeCapability(type=CAPABILITY_TOGGLE, instance=t, parameters={}) for t in toggles),
+        ),
+    )
 
 
 def _entry(options: dict, *devices) -> MagicMock:
@@ -43,6 +59,14 @@ class TestHelpers:
 
         assert light_mode_select_suppressed(_entry(ZONES_ON), device) is False
         assert ripple_flow_number_suppressed(_entry(ZONES_ON), device) is False
+
+    def test_the_select_stays_while_one_of_its_toggles_has_no_zone_light(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(zone_state, "modelled_zone_keys", lambda sku: ("ripple",))
+
+        assert light_mode_select_suppressed(_entry(ZONES_ON), _device()) is False
+        assert ripple_flow_number_suppressed(_entry(ZONES_ON), _device()) is True
 
     def test_a_lamp_with_no_modes_keeps_no_select(self) -> None:
         device = _device(toggles=("rippleLightToggle", "sideLightToggle"))
