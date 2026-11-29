@@ -115,6 +115,7 @@ PLATFORMS: list[Platform] = [
     Platform.EVENT,  # Leak sensor button presses
     Platform.BUTTON,
     Platform.TEXT,  # fork: DIY effect palettes (option-gated, usually empty)
+    Platform.SCENE,  # Tap-to-Run scenes (#288)
 ]
 
 

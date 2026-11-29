@@ -47,6 +47,7 @@ from .api.openapi_events import GoveeOpenApiEventClient
 from .ble_passthrough import BlePassthroughManager
 from .command_confirm import CommandConfirmer, PendingConfirm
 from .kettle.manager import KettleManager
+from .models.one_click import OneClick, OneClickParseResult
 from .status_burst import StatusBurst
 
 from homeassistant.helpers.event import async_call_later
@@ -80,6 +81,8 @@ from .api.lan_client import (
 from .api.lan_control import command_to_lan, lan_brightness_to_device
 from .brightness import normalize_reported_brightness
 from .const import (
+    CONF_ENABLE_ONE_CLICKS,
+    DEFAULT_ENABLE_ONE_CLICKS,
     ACCOUNT_LOGIN_RETRY_INTERVAL,
     ACCOUNT_LOGIN_RETRY_MAX_INTERVAL,
     CONF_ENABLE_H6104_BLE,
@@ -148,6 +151,7 @@ from .const import (
     REACHABLE_PUSH_WINDOW,
     PTREAL_DREAMVIEW_SKUS,
     DREAMVIEW_STATE_FROM_FRAMES_SKUS,
+    LIGHT_ZONE_FRAME_SKUS,
     PTREAL_LIGHT_ZONE_SKUS,
     PTREAL_MAIN_PANEL_BIT,
     PTREAL_RING_MASK,
@@ -216,6 +220,7 @@ from .api.ble_packet import (
     LIGHT_ZONE_RING,
     build_light_zone_ptreal,
     build_packet,
+    build_ripple_flow_ptreal,
     build_segment_brightness_ptreal,
     build_segment_color_ptreal,
     build_segment_color_temp_ptreal,
@@ -361,6 +366,14 @@ HUMIDITY_VERIFICATION_DELAY_SECONDS = 8
 TOPIC_REFRESH_MIN_INTERVAL = 600
 
 
+ONE_CLICK_REFRESH_INTERVAL: Final = timedelta(hours=24)
+
+
+def one_clicks_updated_signal(entry_id: str) -> str:
+    """Dispatcher signal sent when the account's Tap-to-Run list changes."""
+    return f"{DOMAIN}_one_clicks_{entry_id}"
+
+
 def command_kind(command: DeviceCommand) -> str:
     """Supersede key for a command (fork): its capability, not its device.
 
@@ -438,6 +451,8 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
     # coordinators that skip __init__ working.
     _budget_pacing_announced = False
     _header_deferred = False
+    # Tap-to-Run option; the class default keeps hand-built coordinators working.
+    _one_clicks_enabled: bool = False
     # Set by async_shutdown. Timer callbacks run as untracked hass tasks, so
     # one that was mid-await when the entry unloaded must not re-arm itself
     # or open a second MQTT session on the dead coordinator.
@@ -526,6 +541,13 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         self.options_snapshot: dict[str, Any] = dict(config_entry.options)
         self._api_client = api_client
         self._iot_credentials = iot_credentials
+        self._one_clicks_enabled: bool = bool(
+            config_entry.options.get(CONF_ENABLE_ONE_CLICKS, DEFAULT_ENABLE_ONE_CLICKS)
+        )
+        self._one_clicks: dict[str, OneClick] = {}
+        self._one_click_skipped: int = 0
+        self._one_clicks_fetched_at: float | None = None
+        self._one_click_refresh_task: asyncio.Task[None] | None = None
         self._login_retry_unsub: CALLBACK_TYPE | None = None
         # Delay before the next background login retry; doubles per failure.
         self._login_retry_delay: float = ACCOUNT_LOGIN_RETRY_INTERVAL
@@ -551,7 +573,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         self._segment_locks: dict[str, asyncio.Lock] = {}
 
         # Scene cache manager
-        self._scene_cache = SceneCacheManager(api_client)
+        self._scene_cache = SceneCacheManager(
+            api_client,
+            diy_probe=self._probe_account_diys,
+            schedule=self._schedule_diy_probe,
+        )
 
         # Observers for state changes
 
@@ -575,6 +601,8 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # their own topic; commands have to be relayed through the gateway
         # (issue #135).
         self._gateway_routes: dict[str, dict[str, str]] = {}
+        # device_id -> Govee goodsType from the account device list (groups-diys probe).
+        self._goods_types: dict[str, int] = {}
 
         # BLE passthrough manager for MQTT-based commands
         self._ble_manager = BlePassthroughManager(
@@ -895,6 +923,10 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
     def diy_scene_cache_count(self) -> int:
         """Return number of devices with cached DIY scenes."""
         return self._scene_cache.diy_scene_cache_count
+
+    def diy_fetch_result(self, device_id: str) -> dict[str, Any] | None:
+        """Return the last DIY scene fetch outcome for a device (diagnostics)."""
+        return self._scene_cache.diy_fetch_result(device_id)
 
     @property
     def mqtt_connected(self) -> bool:
@@ -1507,6 +1539,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             # Fetch device-specific MQTT topics for publishing commands. Bounded:
             # it hits the legacy + BFF device lists and must not hang setup (#146).
             await self._run_startup_step(self._fetch_device_topics(), "fetch device topics")
+            await self._run_startup_step(self._fetch_one_clicks(), "fetch Tap-to-Runs")
             # Devices are largely poll-triggered responders on their own MQTT
             # topic, not autonomous pushers (see async_publish_status_query).
             # The initial query itself is fired from _on_mqtt_connected, not
@@ -2569,6 +2602,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             # Gateway-attached BLE devices only act on commands published to
             # their gateway's topic, not their own (#135).
             self._gateway_routes = auth_client.gateway_routes()
+            self._goods_types = auth_client.goods_types()
             _LOGGER.debug(
                 "Fetched MQTT topics for %d devices (%d via a gateway)",
                 len(self._device_topics),
@@ -2583,6 +2617,79 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             # but the integration can still function with polling
         except Exception as err:
             _LOGGER.warning("Unexpected error fetching device topics: %s", err)
+
+    @property
+    def one_clicks(self) -> Mapping[str, OneClick]:
+        """The account's Tap-to-Runs by id (empty when the option is off)."""
+        return self._one_clicks
+
+    @property
+    def one_click_skipped(self) -> int:
+        """Count of Tap-to-Runs the last fetch could not use."""
+        return self._one_click_skipped
+
+    @property
+    def one_clicks_enabled(self) -> bool:
+        """Whether the Tap-to-Run option is on."""
+        return self._one_clicks_enabled
+
+    async def _fetch_one_clicks(self) -> None:
+        """Fetch the Tap-to-Run list; any failure keeps the previous list and never raises."""
+        if not self._one_clicks_enabled or not self._iot_credentials:
+            return
+
+        async def _op(auth_client: GoveeAuthClient, token: str) -> Any:
+            return await auth_client.fetch_one_clicks(token)
+
+        result: OneClickParseResult | None = None
+        try:
+            result = await self._async_bff_call(_op, "Tap-to-Run list")
+        except GoveeApiError as err:
+            _LOGGER.debug("Failed to fetch Tap-to-Runs: %s", err)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Unexpected error fetching Tap-to-Runs: %s", type(err).__name__)
+        # Stamped only once the attempt has finished, failed or not, so a failing
+        # endpoint waits for the interval. A cancelled attempt (the bounded
+        # startup step timing out) leaves no stamp and is retried on the next poll.
+        self._one_clicks_fetched_at = time.monotonic()
+        if result is None:
+            return
+        fresh = {one_click.id: one_click for one_click in result.one_clicks}
+        changed = fresh != self._one_clicks or list(fresh) != list(self._one_clicks)
+        self._one_clicks = fresh
+        self._one_click_skipped = result.skipped
+        _LOGGER.debug("Fetched %d Tap-to-Runs (%d skipped)", len(fresh), result.skipped)
+        if changed:
+            async_dispatcher_send(self.hass, one_clicks_updated_signal(self._config_entry.entry_id))
+
+    def _maybe_refresh_one_clicks(self) -> None:
+        """Start a background Tap-to-Run refresh once the TTL has lapsed."""
+        if not self._one_clicks_enabled or not self._iot_credentials or self._shut_down:
+            return
+        # None means no fetch has finished yet (the bounded startup step timed
+        # out, or the account login arrived after setup), so one is due now.
+        fetched_at = self._one_clicks_fetched_at
+        if fetched_at is not None and time.monotonic() - fetched_at < ONE_CLICK_REFRESH_INTERVAL.total_seconds():
+            return
+        task = self._one_click_refresh_task
+        if task is not None and not task.done():
+            return
+        self._one_click_refresh_task = self._config_entry.async_create_background_task(
+            self.hass, self._fetch_one_clicks(), "govee_one_click_refresh"
+        )
+
+    async def async_activate_one_click(self, one_click_id: str) -> bool:
+        """Publish a Tap-to-Run's steps in order; False on the first failure or when MQTT is down."""
+        one_click = self._one_clicks.get(one_click_id)
+        client = self._mqtt_client
+        if one_click is None or client is None or not client.connected:
+            return False
+        total = len(one_click.steps)
+        for index, step in enumerate(one_click.steps):
+            if not await client.async_publish_raw(step.topic, step.payload):
+                _LOGGER.debug("Tap-to-Run step %d of %d failed to publish", index + 1, total)
+                return False
+        return True
 
     def _apply_bff_segment_counts(self, counts: dict[str, int]) -> None:
         """Adopt the account's segment count for SKUs in ``BFF_SEGMENT_COUNT_SKUS`` (#301).
@@ -3950,7 +4057,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                     self._status_query_in_flight = device_id
                     try:
                         await client.async_publish_status_query(topic)
-                        self._mqtt_queries_since_connect += 1
+                        self._count_mqtt_status_query(device_id)
                         await asyncio.sleep(MQTT_STATUS_QUERY_SPACING)
                         if client.connected:
                             # The session outlived this query's window, so AWS
@@ -4252,9 +4359,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             state.brightness = normalize_reported_brightness(device.sku, state.brightness, device.brightness_range)
         if ceiling_fan:
             state.update_ceiling_fan_from_frames(self._op_frames_from(state_data))
-        # Ceiling Light Pro zones (H1252) report main panel / ring on-off only
-        # in an ``aa 30`` frame (issue #223).
-        if device is not None and device.sku.upper() in PTREAL_LIGHT_ZONE_SKUS:
+        # Ceiling lights (H1252 #223, H60A6) report main panel / ring on-off
+        # only in an ``aa 30`` frame.
+        if device is not None and device.sku.upper() in LIGHT_ZONE_FRAME_SKUS:
             state.update_light_zones_from_frames(self._op_frames_from(state_data))
         # The H66A0 reports its mode in an ``aa 05`` frame; that real report
         # replaces HA's optimistic DreamView flag (issue #213).
@@ -4368,6 +4475,21 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                 async_read_raw_settings_once(self),
                 name="govee_mqtt_connected_settings_read",
             )
+
+    def _count_mqtt_status_query(self, device_id: str) -> None:
+        """Count a published status query as silence evidence if the device is online.
+
+        An offline device cannot answer, so when every MQTT device is genuinely
+        offline the quiet session is expected, not broken (#316). The query is
+        still published, because a live device the cloud falsely reports
+        offline answers it and ``update_from_mqtt`` then sets it online (#242).
+        This reads ``state.online``, not ``device_reachable()``.
+
+        Args:
+            device_id: Device the status query was published for.
+        """
+        if (state := self._states.get(device_id)) is not None and state.online:
+            self._mqtt_queries_since_connect += 1
 
     def _arm_mqtt_silence_check(self) -> None:
         """Start the silent-session check for the session that just came up (#222)."""
@@ -4680,7 +4802,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             self._status_query_in_flight = device_id
             try:
                 await client.async_publish_status_query(self._device_topics[device_id])
-                self._mqtt_queries_since_connect += 1
+                self._count_mqtt_status_query(device_id)
                 await asyncio.sleep(MQTT_STATUS_QUERY_SPACING)
                 if client.connected:
                     # As in the sweep: the session outlived this query's window.
@@ -4708,6 +4830,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # Pick up devices added to the account since setup (#101). Throttled and
         # failure-isolated inside the method so it never disrupts the state poll.
         await self._async_maybe_rediscover_devices()
+        self._maybe_refresh_one_clicks()
 
         if not self._devices:
             return self._states
@@ -6105,6 +6228,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             # REST equivalent and fail.
             if isinstance(command, SegmentColorCommand) and device.sku.upper() in PTREAL_SEGMENT_SKUS:
                 if self._ble_manager.available:
+                    if any(index >= 32 for index in command.segment_indices):
+                        _LOGGER.debug("Segment index >= 32 does not fit the 4-byte ptReal mask for %s", device_id)
+                        return False
                     mask = 0
                     for index in command.segment_indices:
                         mask |= 1 << index
@@ -7332,6 +7458,22 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
 
         return success
 
+    async def async_set_ripple_flow(self, device_id: str, speed: int) -> bool:
+        """Set the ripple light's flow speed (0-100) on a ``RIPPLE_FLOW_SKUS`` lamp.
+
+        The Platform API has no capability for it, so the app's ptReal frame
+        goes over LAN when healthy, else the AWS IoT passthrough. Nothing reads
+        the speed back.
+
+        Returns:
+            True if the frame was sent.
+        """
+        device = self._devices.get(device_id)
+        if device is None or not device.supports_ripple_flow:
+            _LOGGER.debug("Ripple flow is not supported on %s", device_id)
+            return False
+        return await self.async_send_raw_ptreal(device_id, bytes(build_ripple_flow_ptreal(speed)))
+
     async def async_send_raw_ptreal(self, device_id: str, frame: bytes | list[bytes]) -> bool:
         """Send raw ptReal BLE frame(s) to a device (developer/debug aid).
 
@@ -7561,6 +7703,12 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                 # entity reading state.toggles agrees with the one that wrote
                 # it, and a later push or poll can still overwrite it.
                 state.toggles[command.toggle_instance] = command.enabled
+                # Lamps that never light some parts together (H60B0: bottom
+                # vs ripple) switch the other group off themselves;
+                # mirror that so those switches do not stay "on".
+                if command.enabled and device is not None:
+                    for other in device.light_toggles_turned_off_by(command.toggle_instance):
+                        state.toggles[other] = False
 
     async def async_get_scenes(
         self,
@@ -7591,6 +7739,28 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         scenes = await self.async_get_scenes(device_id, refresh=True) if device.supports_scenes else []
         diy_scenes = await self.async_get_diy_scenes(device_id, refresh=True) if device.supports_diy_scenes else []
         async_dispatcher_send(self.hass, scenes_refreshed_signal(device_id), scenes, diy_scenes)
+
+    def _schedule_diy_probe(self, coro: Coroutine[Any, Any, None]) -> None:
+        """Run the account DIY probe as a tracked background task, dropped after shutdown."""
+        if self._shut_down:
+            coro.close()
+            return
+        self._config_entry.async_create_background_task(self.hass, coro, "govee_diy_probe")
+
+    async def _probe_account_diys(self, device_id: str, device: GoveeDevice) -> list[int] | None:
+        """List the account's DIY codes for a device; None when it cannot be asked.
+
+        Returns None without IoT credentials, without a known goodsType, or when
+        the account login is unavailable after a token refresh.
+        """
+        goods_type = self._goods_types.get(device_id)
+        if not self._iot_credentials or goods_type is None:
+            return None
+        result: list[int] | None = await self._async_bff_call(
+            lambda client, token: client.fetch_diy_groups(token, device.sku, goods_type, device_id),
+            "account DIY list",
+        )
+        return result
 
     async def async_get_diy_scenes(
         self,
@@ -7727,6 +7897,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             self._mqtt_silence_unsub = None
         if self._command_confirmer is not None:
             self._command_confirmer.cancel_all()
+        if self._one_click_refresh_task is not None and not self._one_click_refresh_task.done():
+            self._one_click_refresh_task.cancel()
+        self._one_click_refresh_task = None
         self.kettles.async_shutdown()
         self.status_burst.async_shutdown()
         # Cancel BFF polling

@@ -51,6 +51,8 @@ ZONE_KEY_BY_TOGGLE: Final[dict[str, str]] = {
     "bottomLightToggle": "downlight",
 }
 
+_RIPPLE_TOGGLE: Final = "rippleLightToggle"
+
 # Attribute the lazily-built registry is cached under on the coordinator. Kept
 # out of the coordinator's __init__ on purpose: no upstream line to conflict.
 _REGISTRY_ATTR: Final = "_govee_zone_state_registry"
@@ -163,6 +165,27 @@ def zone_switch_suppressed(entry: ConfigEntry, sku: str, toggle_instance: str) -
         return False
     zone_key = ZONE_KEY_BY_TOGGLE.get(toggle_instance)
     return zone_key is not None and zone_key in modelled_zone_keys(sku)
+
+
+def light_mode_select_suppressed(entry: ConfigEntry, device: GoveeDevice) -> bool:
+    """Whether the device's light mode select gives way to the zone lights.
+
+    The select picks which exclusive zones are lit, which the zone lights
+    already do. It goes when every toggle it drives belongs to a zone light.
+    """
+    toggles = [toggle for mode in device.light_toggle_modes.values() for toggle in mode]
+    return bool(toggles) and all(zone_switch_suppressed(entry, device.sku, toggle) for toggle in toggles)
+
+
+def ripple_flow_number_suppressed(entry: ConfigEntry, device: GoveeDevice) -> bool:
+    """Whether the device's ripple flow number gives way to the ripple zone's flow rate."""
+    if not zone_switch_suppressed(entry, device.sku, _RIPPLE_TOGGLE):
+        return False
+    profile = profile_for(device.sku)
+    zone_key = ZONE_KEY_BY_TOGGLE[_RIPPLE_TOGGLE]
+    return profile is not None and any(
+        zone.key == zone_key and Capability.ZONE_FLOW_RATE in zone.capabilities for zone in profile.zones
+    )
 
 
 class ZoneStateRegistry:

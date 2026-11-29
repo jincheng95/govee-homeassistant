@@ -110,6 +110,9 @@
       }
     },
     "number": {
+      "govee_ripple_flow": {
+        "default": "mdi:waves-arrow-right"
+      },
       "govee_music_sensitivity": {
         "default": "mdi:microphone"
       },
@@ -126,6 +129,13 @@
       },
       "govee_diy_scene_select": {
         "default": "mdi:palette-advanced"
+      },
+      "govee_light_mode": {
+        "default": "mdi:floor-lamp-torchiere-variant",
+        "state": {
+          "bottom": "mdi:floor-lamp",
+          "ripple": "mdi:waves"
+        }
       },
       "govee_hdmi_source_select": {
         "default": "mdi:hdmi-port"
@@ -295,6 +305,11 @@
     "water_heater": {
       "kettle": {
         "default": "mdi:kettle"
+      }
+    },
+    "scene": {
+      "one_click": {
+        "default": "mdi:gesture-tap-button"
       }
     }
   }

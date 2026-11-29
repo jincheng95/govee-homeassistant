@@ -34,6 +34,12 @@ DREAMVIEW_INDICATOR = 0x00  # Video mode indicator (0x04 is a scene preset!)
 DREAMVIEW_SEGMENTS_ALL = 0x01  # 0x00 = partial, 0x01 = all segments
 DREAMVIEW_STYLE_MOVIE = 0x00  # 0x00 = movie, 0x01 = game
 DREAMVIEW_SATURATION_MAX = 0x64  # Saturation, 0x00-0x64
+# Per-model ON frames that replace the generic one. The H6099 enters video mode
+# on the generic frame but shows nothing (the app lists neither Part nor All);
+# this frame, posted and confirmed on two H6099s, starts the sync (#241).
+DREAMVIEW_FRAME_OVERRIDES: dict[str, tuple[int, ...]] = {
+    "H6099": (0x33, 0x05, 0x00, 0x01, 0x08, 0x64, 0x00, 0x02),
+}
 DIY_MODE_INDICATOR = 0x0A  # DIY mode indicator
 
 # DIY style name to value mapping for select entity
@@ -174,7 +180,7 @@ def build_music_mode_v3_packet(effect_code: int, sensitivity: int) -> bytes:
 
 # H1232 "Ceiling Light Pro" ptReal segment frames (issue #223). The fixture has
 # 17 internal segments (1-16 = RGBIC ring, 17 = main panel) behind a single
-# 3-byte little-endian bitmask, bit i = internal segment i+1 (bits 0-15 =
+# 4-byte little-endian bitmask (the 4th byte is the old pad, #310), bit i = internal segment i+1 (bits 0-15 =
 # ring, bit 16 = main panel). Verified visually on hardware with
 # ``send_raw_ptreal``, frames before the ``build_packet`` checksum:
 #   ring + panel green:          33 05 15 01 00 FF 00 00 00 00 00 00 FF FF 01
@@ -198,8 +204,9 @@ def build_segment_color_ptreal(rgb: RGBColor, mask: int) -> list[int]:
 
     Args:
         rgb: Target colour.
-        mask: 3-byte little-endian segment bitmask, bit i = internal
-              segment i+1 (bits 0-15 = ring, bit 16 = main panel).
+        mask: 4-byte little-endian segment bitmask, bit i = internal
+              segment i+1 (bits 0-15 = ring, bit 16 = main panel; the
+              H7038 uses bits 0-29 for its 30 bulbs, #310).
 
     Returns:
         Packet data bytes (before ``build_packet`` padding/checksum).
@@ -220,6 +227,7 @@ def build_segment_color_ptreal(rgb: RGBColor, mask: int) -> list[int]:
         mask & 0xFF,
         (mask >> 8) & 0xFF,
         (mask >> 16) & 0xFF,
+        (mask >> 24) & 0xFF,
     ]
 
 
@@ -259,7 +267,7 @@ def build_segment_color_temp_ptreal(kelvin: int, white: RGBColor, mask: int) -> 
         kelvin: Colour temperature, clamped to PTREAL_ZONE_MIN_KELVIN -
                 PTREAL_ZONE_MAX_KELVIN.
         white: RGB approximation of ``kelvin``.
-        mask: 3-byte little-endian segment bitmask, as for
+        mask: 4-byte little-endian segment bitmask, as for
               ``build_segment_color_ptreal``.
 
     Returns:
@@ -282,6 +290,7 @@ def build_segment_color_temp_ptreal(kelvin: int, white: RGBColor, mask: int) -> 
         mask & 0xFF,
         (mask >> 8) & 0xFF,
         (mask >> 16) & 0xFF,
+        (mask >> 24) & 0xFF,
     ]
 
 
@@ -308,7 +317,22 @@ def build_light_zone_ptreal(zone: int, on: bool) -> list[int]:
     ]
 
 
-def build_dreamview_packet() -> bytes:
+def build_ripple_flow_ptreal(speed: int) -> list[int]:
+    """Build the H60B0 ripple flow-speed frame data: ``33 05 2c 01 03 <speed>``.
+
+    From the H60B0 frame table posted on #211; verified on an H60B0 over
+    LAN ptReal (2026-11): 10 slowed the ripple lens and 0 stopped it.
+
+    Args:
+        speed: Flow speed 0-100 (0 stops the ripple); clamped to that range.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+    """
+    return [MUSIC_PACKET_PREFIX, 0x05, 0x2C, 0x01, 0x03, max(0, min(100, int(speed)))]
+
+
+def build_dreamview_packet(sku: str | None = None) -> bytes:
     """Build the DreamView (video/camera sync) activation packet.
 
     Byte 2 of a ``0x33 0x05`` frame selects the colour operation mode, and
@@ -324,9 +348,15 @@ def build_dreamview_packet() -> bytes:
     video-off opcode. A device leaves video mode by being given another
     mode, which the integration already does over the REST colour path.
 
+    Args:
+        sku: Device model; a model in ``DREAMVIEW_FRAME_OVERRIDES`` gets its own frame.
+
     Returns:
         20-byte BLE packet that enables video mode.
     """
+    override = DREAMVIEW_FRAME_OVERRIDES.get(sku.upper()) if sku else None
+    if override is not None:
+        return build_packet(list(override))
     # Packet: 33 05 00 [segments] [style] [saturation] 00...00 [XOR]
     data = [
         MUSIC_PACKET_PREFIX,  # 0x33 - Standard command prefix

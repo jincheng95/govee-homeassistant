@@ -245,6 +245,9 @@ def _device_diag(
         # How segment_count was derived (parser, size.max clamp, SKU override),
         # so an over-reported count is diagnosable from a download alone.
         "segment_resolution": device.segment_count_resolution,
+        # Last DIY scene fetch: {"count": n} or {"error": ClassName}; None if never fetched.
+        # Tells an upstream empty list from a setup-time fetch error (#314).
+        "diy_scenes": coordinator.diy_fetch_result(device_id),
     }
     # H7175 kettles: recent distinct pushed frames, command echoes included.
     ble_client = coordinator._ble_devices.get(device_id)
@@ -580,6 +583,12 @@ async def async_get_config_entry_diagnostics(
         # alone, without hardware and without leaking any address.
         "lan_active_count": coordinator.lan_active_count,
         "lan_unmatched_count": coordinator.lan_unmatched_count,
+        # Tap-to-Run (#288): counts only, never names, topics or iotMsg payloads.
+        "one_clicks": {
+            "enabled": coordinator.one_clicks_enabled,
+            "one_click_count": len(coordinator.one_clicks),
+            "one_click_skipped": coordinator.one_click_skipped,
+        },
         **_runtime_diag(coordinator),
     }
     return _redact(diagnostics_data)
