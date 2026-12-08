@@ -1,6 +1,6 @@
 {
   "upstream_ref": "upstream/main",
-  "upstream_commit": "da54dfb8c10e28f76799a1e27411f567cf7adb34",
+  "upstream_commit": "7fdedf17f4a4c9a35803a19f489062113d032a37",
   "identifiers": {
     "device_ids": [
       "00a90cf1815aa91f4d2c0c9dc5037d98bd0907746d923318b2bd03f4fb52895f",
@@ -45,6 +45,7 @@
       "524088c6d30d610a25385066eb494d907dfe87f818f9f6dd56bb67697fbed42f",
       "534ffdc0f306796bdf7b2c7d45c36f5f0b2ffacaf41d80a70e45c4373f368ccb",
       "55b833b4ac4b6f7175f5ec3597e1e5ededabe2afdca6382e1b60c97966ce0447",
+      "560c00b7fa6858bb53dd420f94df0a595bd942a0f94f56be7565164b764b017d",
       "590c93d7f30cb6389338f2d926dce947ff2855b5295db00ee60369d86df972b9",
       "5a95e1b74dc86774071de2bc4f2fffcd4858aa04d8a7b7300408cecab13fbd8f",
       "5aab68d58ed338351691ec00ff8b78a4879dee8e8cbe26b37cd92dc892b93df4",
