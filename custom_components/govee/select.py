@@ -43,6 +43,7 @@ from .platforms.device_settings import async_device_setting_select_entities
 from .platforms.scene_adjust import async_scene_adjust_select_entities, async_start_scene_from_select
 from .entity import GoveeEntity
 from .h6104 import GoveeTVAreaSelect
+from .ice_maker import ice_maker_selects
 from .kettle.entities import kettle_selects
 from .models import (
     GoveeDevice,
@@ -318,6 +319,8 @@ async def async_setup_entry(
 
     # H7175 kettles: Brew mode (selects without switching the kettle on).
     entities.extend(kettle_selects(coordinator))
+    # Ice makers (#329): nugget size, ice making / cleaning.
+    entities.extend(ice_maker_selects(coordinator))
 
     async_add_entities(entities)
     _LOGGER.debug("Set up %d Govee scene select entities", len(entities))

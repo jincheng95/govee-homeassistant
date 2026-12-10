@@ -51,6 +51,7 @@ from .api.protocol import Capability
 from .api.raw_router import async_device_setting, async_zone_power
 from .raw_status import device_settings, record_settings
 from .zone_state import note_zone_power, register_zone_switch, segment_blending_switch, zone_switch_suppressed
+from .ice_maker import ice_maker_switches
 from .models import (
     GoveeDevice,
     MusicModeCommand,
@@ -172,7 +173,7 @@ async def async_setup_entry(
         if (
             device.supports_power
             and not device.is_group
-            and (device.is_heater or device.is_kettle or device.is_aroma_diffuser)
+            and (device.is_heater or device.is_kettle or device.is_aroma_diffuser or device.is_ice_maker)
         ):
             entities.append(GoveeAppliancePowerSwitchEntity(coordinator, device))
 
@@ -250,6 +251,9 @@ async def async_setup_entry(
                     device.name,
                     device.sku,
                 )
+
+    # Ice makers: pre-cool (#329).
+    entities.extend(ice_maker_switches(coordinator))
 
     async_add_entities(entities)
     _LOGGER.debug("Set up %d Govee switch entities", len(entities))
