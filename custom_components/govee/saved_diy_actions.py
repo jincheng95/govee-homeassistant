@@ -70,6 +70,21 @@ async def _account_call(
     return result[0]
 
 
+async def _refresh_diy_list(coordinator: GoveeCoordinator, device: GoveeDevice) -> None:
+    """Rebuild the device's DIY select and effect list from the account.
+
+    Upstream lists the account's DIYs among the DIY options, so a saved or
+    deleted effect has to appear or drop out at once. A failed refresh leaves
+    the account change standing.
+    """
+    if not device.supports_diy_scenes:
+        return
+    try:
+        await coordinator.async_refresh_scenes(device.device_id)
+    except Exception as err:  # noqa: BLE001 - the account change already succeeded
+        _LOGGER.debug("DIY list refresh for %s failed: %s", device.name, err)
+
+
 async def async_save_effect(
     coordinator: GoveeCoordinator, device: GoveeDevice, name: str, effect: saved_diy.SavedEffect, diy_code: int
 ) -> int:
@@ -91,6 +106,7 @@ async def async_save_effect(
         )
 
     effect_id: int = await _account_call(coordinator, device, _create, "saved DIY create", "save_diy_failed")
+    await _refresh_diy_list(coordinator, device)
     return effect_id
 
 
@@ -150,3 +166,4 @@ async def async_delete_effect(coordinator: GoveeCoordinator, device: GoveeDevice
         await saved_diy_cloud.async_delete(session, headers, effect_id)
 
     await _account_call(coordinator, device, _delete, "saved DIY delete")
+    await _refresh_diy_list(coordinator, device)

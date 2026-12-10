@@ -6,6 +6,7 @@ Every record, id and address here is synthetic.
 from __future__ import annotations
 
 import base64
+import inspect
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -249,6 +250,7 @@ def _account_coordinator(*, token: str | None = "tok") -> MagicMock:
         return None if token is None else await operation(None, token)
 
     coordinator._async_bff_call = AsyncMock(side_effect=_bff_call)
+    coordinator.async_refresh_scenes = AsyncMock()
     return coordinator
 
 
@@ -301,6 +303,7 @@ class TestSaveAs:
             "effect": saved_diy.composed(record, "spiral"),
             "diy_code": 77,
         }
+        coordinator.async_refresh_scenes.assert_awaited_once_with(DEVICE_ID)
 
     @pytest.mark.parametrize(
         ("data", "saved"),
@@ -469,16 +472,18 @@ class TestListAndDelete:
 
     async def test_delete_removes_one_of_the_lights_effects(self, session: Any) -> None:
         delete = AsyncMock()
+        coordinator = _account_coordinator()
         with patch.object(saved_diy_cloud, "async_list", AsyncMock(return_value=ACCOUNT_ITEMS)), patch.object(
             saved_diy_cloud, "async_delete", delete
         ):
             await _handle(
                 async_delete_saved_diy_effect_handler,
-                _account_coordinator(),
+                coordinator,
                 _call(SERVICE_DELETE_SAVED_DIY_EFFECT_SCHEMA, effect_id="12"),
             )
         assert delete.await_args.args[2] == 12
         assert delete.await_args.args[1]["Authorization"] == "Bearer tok"
+        coordinator.async_refresh_scenes.assert_awaited_once_with(DEVICE_ID)
 
     async def test_delete_refuses_an_id_the_light_does_not_have(self, session: Any) -> None:
         delete = AsyncMock()
@@ -536,6 +541,45 @@ class TestListAndDelete:
             )
         assert len(listed["effects"]) == len(ACCOUNT_ITEMS)
         delete.assert_awaited_once()
+
+
+class TestDiyListRefresh:
+    """Upstream lists the account's DIYs as DIY options, so save and delete rebuild them."""
+
+    def test_the_refresh_is_the_real_coordinators(self) -> None:
+        refresh = _real_coordinator().async_refresh_scenes
+        assert inspect.iscoroutinefunction(refresh)
+        assert list(inspect.signature(refresh).parameters) == ["device_id"]
+
+    async def test_a_failed_refresh_keeps_the_saved_effect(self, session: Any) -> None:
+        coordinator = _account_coordinator()
+        coordinator.async_refresh_scenes = AsyncMock(side_effect=GoveeApiError("down"))
+        device = coordinator.devices[DEVICE_ID]
+        with patch.object(saved_diy_cloud, "async_create", AsyncMock(return_value=4321)):
+            effect_id = await saved_diy_actions.async_save_effect(coordinator, device, "Candy cane", SAVED, 77)
+        assert effect_id == 4321
+        coordinator.async_refresh_scenes.assert_awaited_once_with(DEVICE_ID)
+
+    async def test_a_light_without_diy_scenes_is_not_refreshed(self, session: Any) -> None:
+        coordinator = _account_coordinator()
+        device = coordinator.devices[DEVICE_ID]
+        device.supports_diy_scenes = False
+        with patch.object(saved_diy_cloud, "async_create", AsyncMock(return_value=1)):
+            await saved_diy_actions.async_save_effect(coordinator, device, "Candy cane", SAVED, 77)
+        coordinator.async_refresh_scenes.assert_not_awaited()
+
+    async def test_a_refused_save_or_delete_refreshes_nothing(self, session: Any) -> None:
+        coordinator = _account_coordinator()
+        device = coordinator.devices[DEVICE_ID]
+        with patch.object(
+            saved_diy_cloud, "async_create", AsyncMock(side_effect=GoveeApiError("name taken"))
+        ), pytest.raises(HomeAssistantError):
+            await saved_diy_actions.async_save_effect(coordinator, device, "Candy cane", SAVED, 77)
+        with patch.object(saved_diy_cloud, "async_list", AsyncMock(return_value=ACCOUNT_ITEMS)), patch.object(
+            saved_diy_cloud, "async_delete", AsyncMock(side_effect=GoveeApiError("gone"))
+        ), pytest.raises(HomeAssistantError):
+            await saved_diy_actions.async_delete_effect(coordinator, device, 12)
+        coordinator.async_refresh_scenes.assert_not_awaited()
 
 
 class TestUpstreamMembers:
