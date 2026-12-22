@@ -758,7 +758,7 @@ class TestLanDiscoveryDiag:
         scan = AsyncMock(return_value=[])
         monkeypatch.setattr("custom_components.govee.diagnostics.async_scan_lan_devices", scan)
         entry = _entry_stub(_coordinator_stub())
-        entry.options = {"lan_targets": "10.20.0.0/30, 10.20.0.51"}
+        entry.options = {"lan_targets": "10.20.0.0/30, 10.20.0.51", "ble_only_devices": "AA:BB:CC:DD:EE:FF"}
         out = await async_get_config_entry_diagnostics(MagicMock(), entry)
 
         lan = out["lan_discovery"]
@@ -774,6 +774,7 @@ class TestLanDiscoveryDiag:
         # The configured subnet/IPs must not appear verbatim anywhere in output.
         rendered = json.dumps(out, default=str)
         assert out["config_entry"]["options"]["lan_targets"] == "**REDACTED**"
+        assert out["config_entry"]["options"]["ble_only_devices"] == "**REDACTED**"
         assert "10.20.0.51" not in rendered
         assert "10.20.0.0/30" not in rendered
 

@@ -940,8 +940,8 @@ SUFFIX_REFRESH_SCENES: Final = "_refresh_scenes"
 SUFFIX_NIGHT_LIGHT: Final = "_night_light"
 SUFFIX_LIGHT_ZONE: Final = "_light_zone_"
 # Fork: zone-light entity model (CONF_ENABLE_ZONE_LIGHTS). A separate namespace
-# from SUFFIX_RIPPLE_LIGHT & co so the zone switches keep their registry entries
-# (and history) when the option is turned back off.
+# from upstream's section lights (SUFFIX_RIPPLE & co), which return when the
+# option is turned off.
 SUFFIX_ZONE: Final = "_zone_"
 SUFFIX_ZONE_FLOW_RATE: Final = "_zone_flow_rate_"
 # Fork: staged DIY-effect authoring controls, gated by the same two options as

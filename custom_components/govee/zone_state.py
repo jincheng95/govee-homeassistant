@@ -99,13 +99,13 @@ def zone_lights_enabled(entry: ConfigEntry) -> bool:
     Strictly a boolean check, not a truthiness one. This option *removes*
     entities when it is on, and the options flow only ever stores real bools —
     so anything else (a half-migrated entry, a stub) is treated as off. Failing
-    towards "keep the switches" is the recoverable direction.
+    towards "keep upstream's entities" is the recoverable direction.
 
     Args:
         entry: The integration's config entry.
 
     Returns:
-        True when zone lights should replace the zone switches.
+        True when zone lights should replace upstream's section lights.
     """
     return entry.options.get(CONF_ENABLE_ZONE_LIGHTS, DEFAULT_ENABLE_ZONE_LIGHTS) is True
 

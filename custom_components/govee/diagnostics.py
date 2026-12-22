@@ -35,6 +35,7 @@ from .api.lan import (
     expand_lan_targets,
 )
 from .const import (
+    CONF_BLE_ONLY_DEVICES,
     CONF_API_KEY,
     CONF_EMAIL,
     CONF_LAN_TARGETS,
@@ -82,6 +83,7 @@ TO_REDACT = {
     # The user's configured LAN targets reveal their internal subnets/device IPs;
     # the scan reports only the resulting target count, so redact the raw option.
     CONF_LAN_TARGETS,
+    CONF_BLE_ONLY_DEVICES,
 }
 
 # Govee device IDs are MAC-derived: 8 colon-separated hex octets

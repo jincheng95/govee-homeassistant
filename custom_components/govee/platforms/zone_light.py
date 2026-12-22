@@ -1,7 +1,7 @@
 """Per-zone light entities for multi-zone lamps (fork feature, OVERRIDE).
 
 Gated by ``enable_zone_lights`` (default off): with it off nothing here runs and
-the zone switches in ``switch.py`` are unchanged. Each zone's colour modes,
+upstream's section lights in ``light.py`` drive the parts. Each zone's colour modes,
 kelvin range and existence come from the profile table — no SKU knowledge here.
 When zone lights exist the whole-device light is demoted to a nameless
 power+brightness master, so ``light.turn_on`` with ``effect:`` must be repointed
