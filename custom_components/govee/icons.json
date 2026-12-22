@@ -7,6 +7,12 @@
       "govee_pump_state": {
         "default": "mdi:pump"
       },
+      "hdmi_signal": {
+        "default": "mdi:video-input-hdmi",
+        "state": {
+          "off": "mdi:video-off-outline"
+        }
+      },
       "govee_water_leak": {
         "default": "mdi:water-alert"
       },
@@ -72,6 +78,18 @@
         "state": {
           "on": "mdi:tray-alert"
         }
+      },
+      "kettle_no_water": {
+        "default": "mdi:water-off",
+        "state": {
+          "off": "mdi:water-check"
+        }
+      },
+      "kettle_fault": {
+        "default": "mdi:kettle-alert",
+        "state": {
+          "off": "mdi:kettle"
+        }
       }
     },
     "button": {
@@ -125,17 +143,38 @@
       },
       "govee_ring_light": {
         "default": "mdi:circle-outline"
+      },
+      "govee_ripple": {
+        "default": "mdi:waves"
+      },
+      "govee_bottom": {
+        "default": "mdi:floor-lamp"
+      },
+      "govee_side": {
+        "default": "mdi:led-strip-variant"
       }
     },
     "number": {
+      "govee_bubble_flow": {
+        "default": "mdi:chart-bubble"
+      },
       "govee_ripple_flow": {
         "default": "mdi:waves-arrow-right"
+      },
+      "govee_sound_volume": {
+        "default": "mdi:volume-high"
       },
       "govee_music_sensitivity": {
         "default": "mdi:microphone"
       },
       "govee_tv_sensitivity": {
         "default": "mdi:camera-metering-center"
+      },
+      "kettle_keep_warm_duration": {
+        "default": "mdi:timer-outline"
+      },
+      "kettle_preset_temperature": {
+        "default": "mdi:kettle"
       }
     },
     "select": {
@@ -150,13 +189,6 @@
       },
       "govee_dreamview_sync_mode": {
         "default": "mdi:television-ambient-light"
-      },
-      "govee_light_mode": {
-        "default": "mdi:floor-lamp-torchiere-variant",
-        "state": {
-          "bottom": "mdi:floor-lamp",
-          "ripple": "mdi:waves"
-        }
       },
       "govee_hdmi_source_select": {
         "default": "mdi:hdmi-port"
@@ -198,6 +230,13 @@
         "default": "mdi:snowflake",
         "state": {
           "cleaning": "mdi:spray-bottle"
+        }
+      },
+      "govee_bubble_direction": {
+        "default": "mdi:swap-vertical",
+        "state": {
+          "rising": "mdi:arrow-up",
+          "sinking": "mdi:arrow-down"
         }
       }
     },
@@ -257,6 +296,12 @@
       "last_measurement": {
         "default": "mdi:clock-check-outline"
       },
+      "ice_maker_production_mass": {
+        "default": "mdi:weight"
+      },
+      "ice_maker_cleaning_hours": {
+        "default": "mdi:timer-outline"
+      },
       "schedule_sleep": {
         "default": "mdi:sleep"
       },
@@ -277,6 +322,12 @@
           "defrosting": "mdi:snowflake-melt",
           "standby": "mdi:power-sleep"
         }
+      },
+      "kettle_scheduled_start": {
+        "default": "mdi:clock-start"
+      },
+      "ice_maker_nightlight_style": {
+        "default": "mdi:palette-outline"
       }
     },
     "switch": {
@@ -331,6 +382,18 @@
       "govee_right_light": {
         "default": "mdi:dock-right"
       },
+      "govee_sound": {
+        "default": "mdi:volume-high",
+        "state": {
+          "off": "mdi:volume-off"
+        }
+      },
+      "govee_left_side": {
+        "default": "mdi:dock-left"
+      },
+      "govee_right_side": {
+        "default": "mdi:dock-right"
+      },
       "govee_back_light": {
         "default": "mdi:television-ambient-light"
       },
@@ -342,6 +405,21 @@
       },
       "ice_maker_precool": {
         "default": "mdi:snowflake-thermometer"
+      },
+      "kettle_keep_warm_switch": {
+        "default": "mdi:thermometer-chevron-up"
+      },
+      "kettle_beep": {
+        "default": "mdi:volume-high",
+        "state": {
+          "off": "mdi:volume-off"
+        }
+      },
+      "kettle_power": {
+        "default": "mdi:kettle",
+        "state": {
+          "off": "mdi:kettle-off"
+        }
       }
     },
     "water_heater": {

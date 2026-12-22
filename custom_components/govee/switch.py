@@ -11,14 +11,16 @@ import logging
 from typing import Any
 
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
-from homeassistant.const import STATE_ON, EntityCategory
+from homeassistant.const import STATE_OFF, STATE_ON, EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
     CONF_ENABLE_H6104_BLE,
     DEFAULT_ENABLE_H6104_BLE,
+    DOMAIN,
     HEATER_AUTO_STOP_STRUCT_SKUS,
     SUFFIX_AMBIENT_LIGHT,
     SUFFIX_BACKGROUND_LIGHT,
@@ -33,7 +35,9 @@ from .const import (
     SUFFIX_MUSIC_MODE,
     SUFFIX_NEBULA_LIGHT,
     SUFFIX_LEFT_LIGHT,
+    SUFFIX_LEFT_SIDE,
     SUFFIX_RIGHT_LIGHT,
+    SUFFIX_RIGHT_SIDE,
     SUFFIX_BACK_LIGHT,
     SUFFIX_PILLAR_LIGHT,
     SUFFIX_BASE_LIGHT,
@@ -43,7 +47,10 @@ from .const import (
     SUFFIX_SIDE_LIGHT,
     SUFFIX_MQTT_OUTLET,
     SUFFIX_SOCKET,
+    SUFFIX_SOUND,
     SUFFIX_WALL_WASHING_LIGHT,
+    TOGGLE_LEFT_SIDE,
+    TOGGLE_RIGHT_SIDE,
 )
 from .coordinator import GoveeConfigEntry, GoveeCoordinator
 from .entity import GoveeEntity
@@ -52,6 +59,7 @@ from .api.raw_router import async_device_setting, async_zone_power
 from .raw_status import device_settings, record_settings
 from .zone_state import note_zone_power, register_zone_switch, segment_blending_switch, zone_switch_suppressed
 from .ice_maker import ice_maker_switches
+from .kettle.entities import kettle_switches
 from .models import (
     GoveeDevice,
     MusicModeCommand,
@@ -97,6 +105,13 @@ NAMED_LIGHT_TOGGLE_SPECS: dict[str, tuple[str, str]] = {
     "backLightToggle": ("govee_back_light", SUFFIX_BACK_LIGHT),
     "pillarLightToggle": ("govee_pillar_light", SUFFIX_PILLAR_LIGHT),
     "baseLightToggle": ("govee_base_light", SUFFIX_BASE_LIGHT),
+}
+
+
+# H610A side switches (#355): ``state.toggles`` key -> (translation_key, unique_id suffix).
+SIDE_SWITCH_SPECS: dict[str, tuple[str, str]] = {
+    TOGGLE_LEFT_SIDE: ("govee_left_side", SUFFIX_LEFT_SIDE),
+    TOGGLE_RIGHT_SIDE: ("govee_right_side", SUFFIX_RIGHT_SIDE),
 }
 
 
@@ -229,6 +244,13 @@ async def async_setup_entry(
             for instance in device.named_light_toggle_instances:
                 if zone_switch_suppressed(entry, device.sku, instance):
                     continue
+                if (
+                    (instance == "rippleLightToggle" and device.supports_ripple_light)
+                    or (instance == "sideLightToggle" and device.supports_side_light)
+                    or (instance == "bottomLightToggle" and device.supports_bottom_light)
+                ):
+                    # The H60B0's section lights (light platform) switch these.
+                    continue
                 spec = NAMED_LIGHT_TOGGLE_SPECS.get(instance)
                 if spec is None:
                     _LOGGER.debug(
@@ -252,8 +274,22 @@ async def async_setup_entry(
                     device.sku,
                 )
 
+        # Glide Lively left/right sides, switched with the app's ``33 33``
+        # ptReal frame (#355).
+        if device.supports_side_switch:
+            for side in SIDE_SWITCH_SPECS:
+                entities.append(GoveeSideSwitchEntity(coordinator, device, side))
+            _LOGGER.debug("Created left/right side switches for %s", device.name)
+
+        # Sound projectors (H6093): the scene's sound, without the light (#378).
+        if device.supports_sound_volume:
+            entities.append(GoveeSoundSwitchEntity(coordinator, device))
+            _LOGGER.debug("Created sound switch for %s", device.name)
+
     # Ice makers: pre-cool (#329).
     entities.extend(ice_maker_switches(coordinator))
+    # H717A kettles: keep warm and Beep Alert.
+    entities.extend(kettle_switches(coordinator))
 
     async_add_entities(entities)
     _LOGGER.debug("Set up %d Govee switch entities", len(entities))
@@ -744,6 +780,110 @@ class GoveeSegmentBlendingSwitchEntity(GoveeEntity, SwitchEntity, RestoreEntity)
             raise self._command_failed()
 
 
+class GoveeSideSwitchEntity(GoveeEntity, SwitchEntity, RestoreEntity):
+    """One side (left or right) of a Glide Lively light (H610A, #355).
+
+    Both sides share one ``33 33`` frame, so the coordinator keeps the two
+    values together in ``state.toggles`` and resends the other side's value
+    with every write. The light never reports them (``aa 33`` gets no reply),
+    so the state is optimistic, restored across restarts, and on by default
+    (the light's normal state).
+    """
+
+    _attr_assumed_state = True
+
+    def __init__(self, coordinator: GoveeCoordinator, device: GoveeDevice, side: str) -> None:
+        """Initialize the side switch entity."""
+        super().__init__(coordinator, device)
+        self._side = side
+        translation_key, suffix = SIDE_SWITCH_SPECS[side]
+        self._attr_translation_key = translation_key
+        self._attr_unique_id = f"{device.device_id}{suffix}"
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last value into the shared state when nothing was sent yet."""
+        await super().async_added_to_hass()
+        state = self.device_state
+        last = await self.async_get_last_state()
+        if state is None or last is None or self._side in state.toggles:
+            return
+        if last.state in (STATE_ON, STATE_OFF):
+            state.toggles[self._side] = last.state == STATE_ON
+
+    @property
+    def is_on(self) -> bool:
+        """Return True if the side is lit (on until set or restored)."""
+        state = self.device_state
+        if state is None:
+            return True
+        return state.toggles.get(self._side, True)
+
+    async def _set(self, enabled: bool) -> None:
+        """Send the side's new value; raise if the frame was not sent."""
+        if not await self.coordinator.async_set_side_switch(self._device_id, self._side, enabled):
+            raise self._command_failed()
+        self.async_write_ha_state()
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Light the side."""
+        await self._set(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Switch the side off."""
+        await self._set(False)
+
+
+class GoveeSoundSwitchEntity(GoveeEntity, SwitchEntity):
+    """The sound of a sound projector such as the H6093, apart from its light (#378).
+
+    The Platform API has no capability for it; the coordinator sends the
+    app's ptReal frame, and the device reports in its status push whether the
+    sound plays. Unknown until the first push. Unavailable while a scene
+    without a sound runs, since there is nothing to start.
+    """
+
+    _attr_translation_key = "govee_sound"
+
+    def __init__(self, coordinator: GoveeCoordinator, device: GoveeDevice) -> None:
+        """Initialize the sound switch entity."""
+        super().__init__(coordinator, device)
+        self._attr_unique_id = f"{device.device_id}{SUFFIX_SOUND}"
+
+    @property
+    def available(self) -> bool:
+        """Return False while the running scene has no sound to start or stop."""
+        state = self.device_state
+        if state is not None and state.sound_id == 0 and not state.sound_playing:
+            return False
+        return super().available
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return whether the sound plays, or None before the device reported it."""
+        state = self.device_state
+        return state.sound_playing if state is not None else None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Start the running scene's sound; raise if none is known or it was not sent."""
+        state = self.device_state
+        if state is None or not state.sound_id:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="no_sound_to_start",
+                translation_placeholders={"device": self._device.name},
+            )
+        await self._set(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Stop the sound; the light keeps running."""
+        await self._set(False)
+
+    async def _set(self, enabled: bool) -> None:
+        """Send the change; raise if the frame was not sent."""
+        if not await self.coordinator.async_set_sound(self._device_id, enabled):
+            raise self._command_failed()
+
+
 class GoveeMusicModeSwitchEntity(GoveeEntity, SwitchEntity):
     """Govee music mode toggle switch entity.
 
@@ -1123,10 +1263,12 @@ class GoveeAppliancePowerSwitchEntity(GoveeEntity, SwitchEntity):
     ) -> None:
         """Initialize the appliance power switch entity."""
         super().__init__(coordinator, device)
-        # Use the device's own name as the switch name, except on an H7175
-        # kettle: its water heater takes the device name and this switch is
-        # "Power" (its translation). Other kettles are unchanged.
-        if not device.decodes_kettle_frames:
+        # Use the device's own name as the switch name, except on a kettle
+        # with a water heater: that takes the device name and this switch is
+        # "Power", with a kettle icon (kettle_power in strings and icons).
+        if device.has_kettle_controls:
+            self._attr_translation_key = "kettle_power"
+        else:
             self._attr_name = None
 
     @property

@@ -35,6 +35,7 @@ from .api import (
 from .api.auth import GoveeAuthClient, _derive_client_id, is_connection_error
 from .api.ble_raw_write import async_disconnect_all
 from .const import (
+    BFF_SEGMENT_COUNT_CLEANUP_FLOOR,
     CONF_API_KEY,
     CONF_EMAIL,
     CONF_ENABLE_DIY_SCENES,
@@ -69,7 +70,12 @@ from .const import (
     SUFFIX_DIY_SPEED,
     SUFFIX_DIY_STYLE_SELECT,
     SCENE_SETTING_SUFFIXES,
+    SUFFIX_BOTTOM_LIGHT,
+    SUFFIX_LIGHT_MODE_SELECT,
+    SUFFIX_SIDE_LIGHT,
+    SUFFIX_RIPPLE_LIGHT,
     SUFFIX_GROUPED_SEGMENT,
+    SUFFIX_KETTLE_KEEP_WARM_STATUS,
     SUFFIX_SCENE_SELECT,
     SUFFIX_SEGMENT,
     SUFFIX_ZONE,
@@ -92,6 +98,12 @@ from .zone_state import zone_lights_enabled
 __all__ = ["GoveeConfigEntry"]
 
 _LOGGER = logging.getLogger(__name__)
+
+# Longest setup waits for the scene lists before starting the platforms (HA
+# gives a platform 60 s; setup must stay well under it, issue #330).
+SCENE_PREFETCH_TIMEOUT = 40
+# Saved scene lists (see _scene_cache_store).
+SCENE_CACHE_STORAGE_VERSION = 1
 
 # Saved cloud request counters (see _async_attach_request_counts_store).
 REQUEST_COUNTS_STORAGE_VERSION = 1
@@ -187,6 +199,11 @@ def _async_create_2fa_issue(hass: HomeAssistant, entry: GoveeConfigEntry) -> Non
     )
 
 
+def _scene_cache_store(hass: HomeAssistant, entry: GoveeConfigEntry) -> Store[dict[str, Any]]:
+    """Per-entry storage for the scene lists (issue #330)."""
+    return Store(hass, SCENE_CACHE_STORAGE_VERSION, f"{DOMAIN}.scene_cache.{entry.entry_id}")
+
+
 def _request_counts_store(hass: HomeAssistant, entry: GoveeConfigEntry) -> Store[dict[str, Any]]:
     """Per-entry storage for the cloud request counters."""
     return Store(hass, REQUEST_COUNTS_STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.request_counts")
@@ -227,8 +244,9 @@ async def _async_attach_request_counts_store(
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: GoveeConfigEntry) -> None:
-    """Delete the entry's saved request counters when the entry is removed."""
+    """Delete the entry's saved request counters and scene lists when the entry is removed."""
     await _request_counts_store(hass, entry).async_remove()
+    await _scene_cache_store(hass, entry).async_remove()
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: GoveeConfigEntry) -> bool:
@@ -383,6 +401,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeConfigEntry) -> boo
     # come up, so the preview sensors' URLs resolve from their first state.
     # Idempotent across entries and reloads.
     await async_register_previews(hass)
+    # Scene lists: load the copy saved at the last run, then fetch every
+    # device's lists at once, so the light and select platforms do not wait on
+    # the Govee cloud one device after the other. The saved copy is served only
+    # where the cloud misses the deadline (issue #330).
+    try:
+        await coordinator.async_prepare_scene_cache(
+            _scene_cache_store(hass, entry),
+            enable_scenes=entry.options.get(CONF_ENABLE_SCENES, DEFAULT_ENABLE_SCENES),
+            enable_diy_scenes=entry.options.get(CONF_ENABLE_DIY_SCENES, DEFAULT_ENABLE_DIY_SCENES),
+            timeout=SCENE_PREFETCH_TIMEOUT,
+        )
+    except Exception as err:  # noqa: BLE001 - the platforms still fetch on their own
+        _LOGGER.warning("Scene list prefetch skipped: %s", err)
 
     # Set up platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -558,13 +589,21 @@ def _async_migrate_hub_device(hass: HomeAssistant, entry: GoveeConfigEntry) -> N
 def _segment_index_out_of_range(suffix: str, device: Any) -> bool:
     """True when a ``_segment_N`` suffix names a segment the device no longer has.
 
-    Only a count lowered deliberately (a SKU override or the size.max clamp)
-    is trusted. A zero count or one taken straight from the API parser may be
-    a transient bad response, and acting on it would delete live entities.
+    Only a count lowered deliberately (a SKU override, the size.max clamp or
+    the account's count for an allow-listed SKU) is trusted. A zero count or
+    one taken straight from the API parser may be a transient bad response,
+    and acting on it would delete live entities. An account count below
+    ``BFF_SEGMENT_COUNT_CLEANUP_FLOOR`` is ignored for the same reason (#368).
     """
     segment_count = device.segment_count
     resolution = device.segment_count_resolution
-    if segment_count <= 0 or not resolution or resolution.get("source") not in ("override", "size_max"):
+    if segment_count <= 0 or not resolution:
+        return False
+    source = resolution.get("source")
+    if source == "bff":
+        if segment_count < BFF_SEGMENT_COUNT_CLEANUP_FLOOR:
+            return False
+    elif source not in ("override", "size_max"):
         return False
     index = suffix[len(SUFFIX_SEGMENT) :]
     return index.isdigit() and int(index) >= segment_count
@@ -714,10 +753,31 @@ async def _async_cleanup_orphaned_entities(
                 # so turning that option off must take them with it.
                 should_remove = True
                 removal_reason = "DIY effect controls disabled"
+            elif (
+                suffix == SUFFIX_KETTLE_KEEP_WARM_STATUS
+                and coordinator.devices[owner_id].kettle_frame_layout == "h717a"
+            ):
+                # The H717A's keep warm is a switch (kettle/entities.py).
+                should_remove = True
+                removal_reason = "H717A keep warm is a switch"
             elif suffix == SUFFIX_DIY_STYLE_SELECT:
                 # The DIY style selector never sent a command; it was removed.
                 should_remove = True
                 removal_reason = "DIY style selector removed"
+            elif suffix == SUFFIX_RIPPLE_LIGHT and coordinator.devices[owner_id].supports_ripple_light:
+                # The Ripple light replaces the ripple on/off switch (H60B0).
+                should_remove = True
+                removal_reason = "ripple switch replaced by the Ripple light"
+            elif suffix == SUFFIX_BOTTOM_LIGHT and coordinator.devices[owner_id].supports_bottom_light:
+                should_remove = True
+                removal_reason = "bottom switch replaced by the Bottom light"
+            elif suffix == SUFFIX_SIDE_LIGHT and coordinator.devices[owner_id].supports_side_light:
+                should_remove = True
+                removal_reason = "side switch replaced by the Side light"
+            elif suffix == SUFFIX_LIGHT_MODE_SELECT:
+                # The H60B0 Light mode select gave way to its section lights.
+                should_remove = True
+                removal_reason = "light mode select removed"
 
         if should_remove:
             entries_to_remove.append(entity_entry)

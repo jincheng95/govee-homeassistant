@@ -71,7 +71,10 @@ async def async_setup_entry(
     entities: list[BinarySensorEntity] = []
 
     # Water-tank-full sensor for dehumidifiers — always exposed since it
-    # maps to a real device event and there's one per device, not 3×N.
+    # maps to a real device event and there's one per device, not 3×N. The
+    # H7150's status-frame bucket flag (account login) drives the same sensor;
+    # it is still created on the event capability, which every H7150 seen so
+    # far lists, so an API-key-only setup never gets one nothing can write.
     for device in coordinator.devices.values():
         if device.is_group:
             continue
@@ -102,6 +105,10 @@ async def async_setup_entry(
         # options, so they were previously mis-created as moisture sensors.
         if device.supports_presence_event:
             entities.append(GoveeOccupancyBinarySensor(coordinator, device))
+        # H6604 HDMI input signal, read locally over Bluetooth while the owner
+        # has turned on the HDMI signal option.
+        if coordinator.supports_hdmi_signal(device.device_id) is True:
+            entities.append(GoveeHdmiSignalBinarySensor(coordinator, device))
         # Overall per-device connectivity (one entity, always exposed) — carries
         # the full per-transport last-received / last-sent breakdown as
         # attributes. The granular per-transport entities below stay opt-in.
@@ -164,6 +171,14 @@ class GoveeWaterFullBinarySensor(GoveeEntity, BinarySensorEntity, RestoreEntity)
     across HA restarts instead of silently clearing it to unknown. The
     ``changed_at`` attribute carries the time of the last event or manual
     clear for custom automations.
+
+    The H7150 also reports its bucket switch as a live flag in every AWS IoT
+    status push (``aa 17`` byte 5, see
+    :meth:`GoveeDeviceState.update_water_full_from_frames`, account login
+    required), so on that model the sensor turns off by itself once the bucket
+    is back in place and turns on even when the event push never arrives.
+    ``changed_at`` then marks each flag change and survives restarts. The
+    sensor still needs the ``waterFullEvent`` capability to be created.
     """
 
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
@@ -328,6 +343,35 @@ class GoveeOccupancyBinarySensor(GoveeEntity, BinarySensorEntity):
         """Return True when a body is present."""
         state = self.device_state
         return state.presence if state else None
+
+
+class GoveeHdmiSignalBinarySensor(GoveeEntity, BinarySensorEntity):
+    """Whether an H6604's selected HDMI input has a picture.
+
+    The box stays powered on and in video mode when its source stops, and
+    goes dark by itself, so power and DreamView can't tell a lit box from a
+    dark one. This is the flag the Govee app uses for its "HDMI port is not
+    connected to the playback source" notice. It is read over Bluetooth on the
+    poll cadence and updated at once from the box's own notification while a
+    link is open. ``None`` until the first reply.
+    """
+
+    _attr_translation_key = "hdmi_signal"
+
+    def __init__(self, coordinator: GoveeCoordinator, device: Any) -> None:
+        """Initialize the HDMI signal binary sensor."""
+        super().__init__(coordinator, device)
+        self._attr_unique_id = f"{device.device_id}_hdmi_signal"
+
+    @property
+    def available(self) -> bool:
+        """Follow Bluetooth and the reading's age only; the cloud can't confirm it."""
+        return self.coordinator.hdmi_signal_available(self._device_id)
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return True while the selected HDMI input has a picture."""
+        return self.coordinator.hdmi_signal(self._device_id)
 
 
 class GoveeReportedOnlineBinarySensor(GoveeEntity, BinarySensorEntity):

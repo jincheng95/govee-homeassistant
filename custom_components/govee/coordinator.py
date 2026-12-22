@@ -14,7 +14,7 @@ import time
 import zlib
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Any, Final
+from typing import Any, Final, Literal, NamedTuple
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
@@ -45,6 +45,7 @@ from .api import (
 from .api.auth import GoveeAuthClient, _derive_client_id, is_connection_error
 from .api.ble_status import H6104Report
 from .api.openapi_events import GoveeOpenApiEventClient
+from .api.projector import DIRECTION_RISING, build_projector_frames, parse_projector_status
 from .ble_passthrough import BlePassthroughManager
 from .command_confirm import CommandConfirmer, PendingConfirm
 from .kettle.manager import KettleManager
@@ -63,6 +64,9 @@ except ImportError:  # pragma: no cover — HA installs without Bluetooth
     GoveeBLEDevice = None  # type: ignore[assignment,misc]
 
 from .ble_advertisement import BleAdvertisementHandler
+from .ble_advertisement import ble_address_from_device_id as _ble_address_from_device_id
+from .ble_advertisement import ble_address_present as _ble_address_present
+from .ble_advertisement import parse_ble_only_devices
 from .ble_advertisement import sku_from_ble_name as _sku_from_ble_name  # noqa: F401
 from .api.mqtt_control import color_legacy_followup, command_to_mqtt
 from .api.lan import (
@@ -82,12 +86,20 @@ from .api.lan_client import (
 from .api.lan_control import command_to_lan, lan_brightness_to_device
 from .brightness import normalize_reported_brightness
 from .const import (
+    BLE_ONLY_SKU,
+    BLE_STATIC_ADVERT_SKUS,
+    BLE_COLOR_VIDEO_ONLY_SKUS,
+    CONF_BLE_ONLY_DEVICES,
     CONF_ENABLE_ONE_CLICKS,
     DEFAULT_ENABLE_ONE_CLICKS,
+    CONF_ENABLE_SCENES,
+    DEFAULT_ENABLE_SCENES,
     ACCOUNT_LOGIN_RETRY_INTERVAL,
     ACCOUNT_LOGIN_RETRY_MAX_INTERVAL,
     CONF_ENABLE_H6104_BLE,
     DEFAULT_ENABLE_H6104_BLE,
+    CONF_ENABLE_H6604_HDMI_SIGNAL,
+    DEFAULT_ENABLE_H6604_HDMI_SIGNAL,
     HEATER_AUTO_STOP_STRUCT_SKUS,
     CONF_API_TEMPERATURE_UNIT,
     CONF_EMAIL,
@@ -105,6 +117,9 @@ from .const import (
     KETTLE_FOLLOWUP_MIN_REMAINING,
     DEFAULT_ENABLE_MQTT_CONTROL,
     BFF_SEGMENT_COUNT_SKUS,
+    LOCAL_COLOR_TEMP_SKUS,
+    BUBBLE_LIGHT_SEGMENT_INDEX,
+    BUBBLE_LIGHT_WHITE_MIN_CHANNEL,
     MQTT_COLOR_SKUS,
     DEFAULT_MQTT_STATUS_INTERVAL,
     DEFAULT_PROBE_POLL_INTERVAL,
@@ -118,9 +133,14 @@ from .const import (
     KEY_IOT_CREDENTIALS,
     KEY_IOT_LOGIN_FAILED,
     LAN_CORRELATION_TTL_SECONDS,
+    LAN_PTREAL_EXCLUDED_SKUS,
     LAN_READ_MISS_DEMOTE_THRESHOLD,
+    LAN_READ_RETRY_WINDOW,
     LAN_RESCAN_INTERVAL,
     LAN_SETUP_RETRY_MAX_INTERVAL,
+    LAN_STALE_POLL_FACTOR,
+    LAN_STALE_SECONDS,
+    LAN_WRITE_CONFIRM_RETRY_DELAY,
     LAN_WRITE_CONFIRM_TIMEOUT,
     LAN_WRITE_SUPPRESS_SECONDS,
     LAN_WRITE_SUPPRESS_THRESHOLD,
@@ -152,15 +172,22 @@ from .const import (
     REACHABLE_PUSH_WINDOW,
     PTREAL_DREAMVIEW_SKUS,
     DREAMVIEW_STATE_FROM_FRAMES_SKUS,
+    SCENE_STATE_FROM_FRAMES_SKUS,
     LIGHT_ZONE_FRAME_SKUS,
     PTREAL_LIGHT_ZONE_SKUS,
     PTREAL_MAIN_PANEL_BIT,
+    PTREAL_ONLY_SEGMENT_SKUS,
     PTREAL_RING_MASK,
+    PTREAL_BATCH_SEGMENT_SKUS,
+    SEGMENT_FRAMES_MASKED,
+    SEGMENT_FRAMES_SIDE_LIGHT,
     PTREAL_SEGMENT_SKUS,
     PTREAL_ZONE_MAX_KELVIN,
     PTREAL_ZONE_MIN_KELVIN,
     RECENT_COMMAND_WINDOW_SECONDS,
     SIGNAL_SEGMENT_READBACK,
+    TOGGLE_LEFT_SIDE,
+    TOGGLE_RIGHT_SIDE,
     resolve_fahrenheit_conversion,
 )
 from .request_budget import (
@@ -208,6 +235,7 @@ from .models.commands import (
     OscillationCommand,
     PowerCommand,
     RangeCommand,
+    SnapshotCommand,
     SceneCommand,
     SegmentBrightnessCommand,
     SegmentColorCommand,
@@ -220,11 +248,20 @@ from .api.ble_packet import (
     LIGHT_ZONE_MAIN,
     LIGHT_ZONE_RING,
     build_light_zone_ptreal,
+    build_bottom_brightness_ptreal,
+    build_bottom_color_temp_ptreal,
     build_packet,
+    build_ripple_brightness_ptreal,
+    build_ripple_color_ptreal,
     build_ripple_flow_ptreal,
+    build_side_light_brightness_ptreal,
+    build_side_light_color_ptreal,
     build_segment_brightness_ptreal,
     build_segment_color_ptreal,
     build_segment_color_temp_ptreal,
+    build_side_switch_ptreal,
+    build_sound_play_ptreal,
+    build_sound_volume_ptreal,
     calculate_checksum,
     encode_packet_base64,
     music_v3_effect_code,
@@ -254,7 +291,6 @@ from .models.device import (
     MAINS_POWERED_BATTERY_SKUS,
     MAINS_POWERED_DEVICE_TYPES,
     PROBE_THERMOMETER_BFF_SKUS,
-    FRAME_CLIMATE_DEHUMIDIFIER_SKUS,
     looks_like_group_id,
 )
 from .models.account_diy import AccountDiy
@@ -263,7 +299,9 @@ from .api.lan_nudge import async_cancel_nudges, async_note_cloud_push
 from . import lan_delivery
 from . import lan_udp_health
 from . import lan_confirm
+from .models.scene_library import LibraryScene, ReportedScene, match_developer_scene
 from .scene_cache import SceneCacheManager, scenes_refreshed_signal
+from .scene_library_cache import SceneLibraryCache
 from .repairs import (
     async_create_mqtt_issue,
     async_create_rate_limit_issue,
@@ -281,6 +319,26 @@ from .repairs import (
 IOT_RELOGIN_MAX_INTERVAL = 21600
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long a per-light projector write waits for the status report it needs (#326).
+PROJECTOR_STATUS_WAIT_STEPS: Final = 20
+PROJECTOR_STATUS_WAIT_STEP_SECONDS: Final = 0.25
+# Projector changes arriving this close together share one upload (#326). Each
+# upload carries every light, and the projector works through them one by one,
+# so a scene sent as one per light takes seconds to settle.
+PROJECTOR_BATCH_SECONDS: Final = 0.1
+
+
+@dataclasses.dataclass
+class _ProjectorBatch:
+    """Projector changes waiting to go out in one upload."""
+
+    task: asyncio.Task[None] | None = None
+    changes: dict[int, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    flow: int | None = None
+    direction: int | None = None
+    commands: list[DeviceCommand] = dataclasses.field(default_factory=list)
+
 
 # Toggle instance -> ``33 30`` zone byte for PTREAL_LIGHT_ZONE_SKUS (issue #223).
 _PTREAL_LIGHT_ZONES: Final = {
@@ -307,6 +365,10 @@ STARTUP_STEP_TIMEOUT = 30
 # with a small gap so a "scene" that hits every segment doesn't drop
 # commands with empty JSON responses (issue #53).
 SEGMENT_COMMAND_PACING_SECONDS = 0.12
+
+# Segment changes to a PTREAL_BATCH_SEGMENT_SKUS device this close together
+# share one ptReal message, which the device applies in one step.
+SEGMENT_BATCH_SECONDS = 0.1
 
 # Tolerance (device-native brightness units) for confirming a LAN brightness
 # write by reading the device back. A LAN devStatus reports brightness on the
@@ -395,6 +457,32 @@ def command_kind(command: DeviceCommand) -> str:
         return f"{command.capability_type}:{command.instance}"
     except Exception:  # pragma: no cover - defensive, properties are constants
         return type(command).__name__
+
+
+class _SegmentFrames(NamedTuple):
+    """How one PTREAL_BATCH_SEGMENT_SKUS frame format writes segments."""
+
+    color: Callable[[RGBColor, int], list[int]]
+    brightness: Callable[[int, int], list[int]]
+    # Indices from here on do not fit the format's masks.
+    max_index: int
+
+
+_SEGMENT_FRAMES: dict[str, _SegmentFrames] = {
+    # The brightness frame's mask is three bytes.
+    SEGMENT_FRAMES_MASKED: _SegmentFrames(build_segment_color_ptreal, build_segment_brightness_ptreal, 24),
+    SEGMENT_FRAMES_SIDE_LIGHT: _SegmentFrames(build_side_light_color_ptreal, build_side_light_brightness_ptreal, 16),
+}
+
+
+@dataclasses.dataclass
+class _SegmentBatch:
+    """Segment changes waiting to go out in one ptReal message."""
+
+    task: asyncio.Task[bool] | None = None
+    colors: dict[int, RGBColor] = dataclasses.field(default_factory=dict)
+    levels: dict[int, int] = dataclasses.field(default_factory=dict)
+    commands: list[DeviceCommand] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -581,6 +669,10 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # lock keeps one in flight at a time, paced by
         # SEGMENT_COMMAND_PACING_SECONDS to stay under the 100/min cap.
         self._segment_locks: dict[str, asyncio.Lock] = {}
+        self._projector_batches: dict[str, _ProjectorBatch] = {}
+        self._projector_power_on: dict[str, asyncio.Task[bool]] = {}
+
+        self._segment_batches: dict[str, _SegmentBatch] = {}
 
         # Scene cache manager
         self._scene_cache = SceneCacheManager(
@@ -589,6 +681,12 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         )
         # How the last app-only DIY started, per device (#314, #298), for diagnostics.
         self._app_diy_activation: dict[str, str] = {}
+        # The app's scene library per SKU: turns the scene code a light reports
+        # in its pushes into the scene (fetched in the background, daily at most).
+        self._scene_library = SceneLibraryCache(
+            self._async_fetch_scene_library,
+            lambda coro, name: config_entry.async_create_background_task(self.hass, coro, name),
+        )
 
         # Observers for state changes
 
@@ -734,6 +832,14 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # owned by the BFF poll, not /device/state. Tracked here so
         # _fetch_device_state skips the (futile) developer poll for them.
         self._bff_thermometer_ids: set[str] = set()
+        # Devices added from CONF_BLE_ONLY_DEVICES: absent from the Developer
+        # API, controlled over Bluetooth only, never polled over the cloud.
+        self._ble_only_ids: set[str] = set()
+        # H6604 HDMI input signal per device with its receive time, from
+        # Bluetooth reads/notifications. Kept outside GoveeDeviceState so cloud
+        # polls can't reset it.
+        self._hdmi_signal: dict[str, tuple[bool, datetime]] = {}
+        self._hdmi_read_task: asyncio.Task[None] | None = None
         # Developer-API devices the BFF also lists but has no reading for yet
         # (issue #151). They stay on the Developer poll — claiming them would
         # leave the sensor permanently unknown — and are promoted into
@@ -760,6 +866,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # clear) — backs the sensor's changed_at attribute and restart
         # restore (#118).
         self._water_full_changed_at: dict[str, datetime] = {}
+        # H7150s whose status frame reported the bucket since startup, and
+        # those whose changed_at is only that first frame's time, which
+        # restore_water_full replaces when the bucket did not move.
+        self._tank_frames_seen: set[str] = set()
+        self._tank_stamp_provisional: set[str] = set()
         # Ice maker one-shot events (cleaning completed, run interrupted, #329).
         self._ice_maker_event_listeners: dict[str, list[Callable[[str], None]]] = {}
         # Monotonic stamp of the last account re-login attempt, throttling
@@ -861,6 +972,10 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         self._lan_unmatched: list[Mapping[str, Any]] = []
         # Consecutive solicited-read misses per device, for demotion (LAN-011).
         self._lan_read_misses: dict[str, int] = {}
+        # Devices demoted out of _lan_devices by read misses. Still read every
+        # poll, and promoted back on their first reply instead of waiting for
+        # the next rescan (#361).
+        self._lan_demoted: dict[str, LanDeviceInfo] = {}
         # Consecutive LAN write-confirm failures (value mismatch / no reply) per
         # device. Drives WRITE suppression only — never transport health, which
         # is read-driven — so a device that reports a write late never flaps the
@@ -988,6 +1103,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         """Return health for (device, transport), or None if untracked."""
         return self._transport.get(device_id, transport)
 
+    @property
+    def lan_write_only(self) -> set[str]:
+        """Device IDs pinned as write-only LAN targets (``ip!``, #164)."""
+        return self._lan_write_only
+
     def device_reachable(self, device_id: str) -> bool:
         """Whether any transport says the device is there (#242).
 
@@ -999,6 +1119,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         state = self._states.get(device_id)
         if state is None:
             return False
+        if device_id in self._ble_only_ids:
+            # No cloud polls ever reset a Bluetooth-only device's optimistic
+            # online flag. Its availability must follow current BLE health.
+            health = self._transport.get(device_id, "ble")
+            return health is not None and health.is_available
         if state.online:
             return True
         for kind in ("lan", "ble"):
@@ -1114,8 +1239,28 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             client_configured=self._mqtt_client is not None,
         )
 
+    def _ble_address_present(self, device_id: str) -> bool:
+        """Return True if HA's Bluetooth manager still sees this device's address.
+
+        Home Assistant only dispatches advertisement callbacks when the data
+        changes. A device whose advertisement never changes (H6604) is still
+        heard by the scanners, but would look stale to a callback timestamp.
+        """
+        client = self._ble_devices.get(device_id)
+        if client is None:
+            return False
+        device = self._devices.get(device_id)
+        if device is None or device.sku not in BLE_STATIC_ADVERT_SKUS:
+            return False
+        return _ble_address_present(self.hass, client.address)
+
     def _refresh_ble_staleness(self) -> None:
-        """Mark BLE unavailable for devices whose last advertisement is stale."""
+        """Mark BLE unavailable for devices whose last advertisement is stale.
+
+        Devices still present in HA's Bluetooth manager are treated like a live
+        GATT link: never aged out merely because their unchanged adverts did not
+        reach our change-only callback.
+        """
         self._transport.refresh_ble_staleness(
             self._devices,
             set(self._ble_devices.keys()),
@@ -1123,6 +1268,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                 did
                 for did, client in self._ble_devices.items()
                 if client.supports_readback is True and client.is_connected is True
+            },
+            presence_available={
+                did: self._ble_write_eligible(did)
+                for did in self._ble_devices
+                if did in self._devices and self._devices[did].sku in BLE_STATIC_ADVERT_SKUS
             },
         )
 
@@ -1135,8 +1285,31 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         Runs AFTER :meth:`_refresh_lan_reads` so a read applied this cycle has
         already stamped success and the device is not falsely marked stale.
         """
-        self._transport.refresh_lan_staleness(self._devices, set(self._lan_devices))
+        self._transport.refresh_lan_staleness(
+            self._devices,
+            set(self._lan_devices),
+            stale_seconds=self._lan_stale_seconds(),
+        )
         lan_udp_health.refresh(self)
+
+    def _lan_stale_seconds(self) -> float:
+        """Age past which a LAN read counts as stale, scaled to the current poll.
+
+        LAN reads only happen once per coordinator poll, and budget pacing, the
+        idle cadence and rate-limit back-off all stretch the poll past the 60s
+        default. Against a fixed ``LAN_STALE_SECONDS`` a single missed read at a
+        119s poll already marked the device ``stale_lan``, so its connection
+        mode flipped between ``lan`` and ``cloud_api`` several times an hour and
+        LAN-only commands failed while it read ``cloud_api``. Keep
+        ``LAN_STALE_SECONDS`` as the floor and tolerate one missed read at the
+        current interval.
+        """
+        interval: timedelta | None = getattr(self, "update_interval", None) or getattr(
+            self, "_original_update_interval", None
+        )
+        if interval is None:
+            return float(LAN_STALE_SECONDS)
+        return max(float(LAN_STALE_SECONDS), interval.total_seconds() * LAN_STALE_POLL_FACTOR)
 
     @property
     def states(self) -> dict[str, GoveeDeviceState]:
@@ -1869,6 +2042,22 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         grace_window = min(2 * poll_seconds, OPTIMISTIC_GRACE_CAP_SECONDS)
         return (time.monotonic() - optimistic_ts) < grace_window
 
+    def _lan_read_is_fresh(self, device_id: str) -> bool:
+        """Return ``True`` when a LAN read was applied within the last two polls (#345).
+
+        A device that answered its own ``devStatus`` that recently is a better
+        source for power and brightness than the cloud poll, which can report
+        the state from before a change for minutes.
+        """
+        if device_id not in self._lan_devices:
+            return False
+        health = self._transport.get(device_id, "lan")
+        if health is None or not health.is_available or health.last_read_ts is None:
+            return False
+        poll_seconds = self.update_interval.total_seconds() if self.update_interval is not None else 60.0
+        age = (datetime.now(timezone.utc) - health.last_read_ts).total_seconds()
+        return age < 2 * poll_seconds
+
     def _apply_lan_read(self, device_id: str, status: LanDevStatus, *, notify: bool = True) -> None:
         """Overlay a parsed LAN ``devStatus`` onto a device's existing state.
 
@@ -1949,10 +2138,14 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         ``async_set_updated_data``: ``_async_update_data`` returns ``self._states``
         so HA fires listeners. A device that answers resets its miss counter; a
         device silent for ``LAN_READ_MISS_DEMOTE_THRESHOLD`` consecutive polls is
-        demoted out of the LAN map so reads AND writes fall back to MQTT/REST
-        until a rescan re-promotes it.
+        demoted out of the LAN map so reads AND writes fall back to MQTT/REST.
+
+        A device that misses the first read is asked once more in the same
+        poll with a longer window, since Wi-Fi power saving delays some replies
+        by hundreds of milliseconds. A demoted device is still read every poll
+        and is promoted back on its first reply (#361).
         """
-        if self._lan_client is None or not self._lan_devices:
+        if self._lan_client is None or not (self._lan_devices or self._lan_demoted):
             return
 
         ip_to_device = {
@@ -1963,10 +2156,29 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             # of _lan_devices every LAN_READ_MISS_DEMOTE_THRESHOLD cycles.
             if info.ip and device_id not in self._lan_write_only
         }
-        if not ip_to_device:
+        demoted_ips = {
+            info.ip: device_id
+            for device_id, info in self._lan_demoted.items()
+            if info.ip and info.ip not in ip_to_device and device_id not in self._lan_devices
+        }
+        if not ip_to_device and not demoted_ips:
             return
 
-        replies = await self._lan_client.async_read_batch(list(ip_to_device))
+        replies = await self._lan_client.async_read_batch([*ip_to_device, *demoted_ips])
+        missed = [ip for ip in ip_to_device if ip not in replies]
+        if missed and self._lan_client is not None:
+            replies.update(await self._lan_client.async_read_batch(missed, window=LAN_READ_RETRY_WINDOW))
+
+        for ip, device_id in demoted_ips.items():
+            status = replies.get(ip)
+            info = self._lan_demoted.get(device_id)
+            if status is None or info is None:
+                continue
+            del self._lan_demoted[device_id]
+            self._lan_devices[device_id] = info
+            self._lan_read_misses[device_id] = 0
+            self._apply_lan_read(device_id, status, notify=False)
+            _LOGGER.debug("Govee LAN: %s answered a read again — back on LAN", device_id)
 
         demoted: list[str] = []
         for ip, device_id in ip_to_device.items():
@@ -1982,13 +2194,15 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                     demoted.append(device_id)
 
         for device_id in demoted:
-            self._lan_devices.pop(device_id, None)
+            demoted_info = self._lan_devices.pop(device_id, None)
+            if demoted_info is not None:
+                self._lan_demoted[device_id] = demoted_info
             self._lan_read_misses.pop(device_id, None)
             self._lan_write_misses.pop(device_id, None)
             self._lan_write_suppressed_until.pop(device_id, None)
             _LOGGER.debug(
                 "Govee LAN: demoting %s after %d consecutive read misses — reads "
-                "and writes fall back to MQTT/REST until a rescan re-promotes it",
+                "and writes fall back to MQTT/REST until it answers a read again",
                 device_id,
                 LAN_READ_MISS_DEMOTE_THRESHOLD,
             )
@@ -2092,6 +2306,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             rebuilt[device_id] = info
             self._lan_read_misses[device_id] = 0
         self._lan_devices = rebuilt
+        self._lan_demoted = {
+            device_id: info
+            for device_id, info in self._lan_demoted.items()
+            if device_id not in rebuilt and info.ip not in claimed_ips
+        }
         self._lan_unmatched = list(unmatched)
 
     async def _discover_devices(self) -> None:
@@ -2135,6 +2354,17 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                     # #240: the Platform API omits colorRgb for these SKUs; colour is sent over AWS IoT.
                     device = device.with_synthetic_color_rgb()
 
+                kelvin_range = LOCAL_COLOR_TEMP_SKUS.get(device.sku.upper())
+                lan_off = str(self._config_entry.options.get(CONF_LAN_TARGETS, "")).strip().lower() == "off"
+                if kelvin_range and not device.is_group and (self._iot_credentials or not lan_off):
+                    # The Platform API omits colorTemperatureK for these SKUs; it is sent over LAN / AWS IoT.
+                    device = device.with_synthetic_color_temp(*kelvin_range)
+
+                light_count = PTREAL_ONLY_SEGMENT_SKUS.get(device.sku.upper())
+                if self._iot_credentials and light_count and not device.is_group:
+                    # #326: no segment capability on the Platform API; the lights are set over AWS IoT.
+                    device = device.with_synthetic_segments(light_count)
+
                 _LOGGER.debug("Adding device to coordinator: %s", device.device_id)
                 self._devices[device.device_id] = device
                 # Create empty state for each device
@@ -2147,6 +2377,8 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                 self._enable_groups,
             )
 
+            self._add_ble_only_devices()
+
             # Clean up scene caches for devices no longer discovered
             self._scene_cache.cleanup_stale(set(self._devices))
 
@@ -2158,6 +2390,33 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             raise ConfigEntryAuthFailed("Invalid API key") from err
         except GoveeApiError as err:
             raise UpdateFailed(f"Failed to discover devices: {err}") from err
+
+    def _add_ble_only_devices(self) -> None:
+        """Add the Bluetooth-only devices configured in the options.
+
+        A device the cloud already lists (same BLE MAC) is left to the cloud
+        entry, so configuring it here never creates a duplicate.
+        """
+        raw = self._config_entry.options.get(CONF_BLE_ONLY_DEVICES, "")
+        try:
+            device_ids = parse_ble_only_devices(raw)
+        except ValueError as err:
+            _LOGGER.warning("Ignoring Bluetooth-only devices option: %s", err)
+            return
+        cloud_macs = {_ble_address_from_device_id(did, device.sku) for did, device in self._devices.items()}
+        sku = BLE_ONLY_SKU
+        for device_id in device_ids:
+            mac = _ble_address_from_device_id(device_id, sku)
+            if mac in cloud_macs:
+                _LOGGER.debug("Bluetooth-only device %s is listed by the cloud; using the cloud device", device_id)
+                continue
+            suffix = (mac or device_id).replace(":", "")[-4:]
+            self._devices[device_id] = GoveeDevice.synthetic_ble_only(device_id, sku, f"Govee {sku} {suffix}")
+            # Reachability comes from BLE advertisements, not the cloud flag.
+            self._states[device_id] = dataclasses.replace(GoveeDeviceState.create_empty(device_id), online=False)
+            self._ensure_transport_health(device_id)
+            self._ble_only_ids.add(device_id)
+            _LOGGER.debug("Added Bluetooth-only %s device %s", sku, device_id)
 
     async def _async_maybe_rediscover_devices(self) -> None:
         """Re-check the account device list and reload when new devices appear.
@@ -2212,6 +2471,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             on_raw_frames=self._on_mqtt_raw_frames,
             on_connected=self._on_mqtt_connected,
             on_disconnected=self._on_mqtt_disconnected,
+            is_kettle=self._mqtt_is_kettle,
         )
 
         if self._mqtt_client.available:
@@ -2267,6 +2527,14 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         across polls. This replaces the BFF deviceSettings ``waterFull``
         field, which turned out to be the app's "Full Bucket Alert"
         notification *setting*, not live tank state (issue #118).
+
+        On the H7150 the AWS IoT status frame reports the bucket switch as a
+        live level (``update_water_full_from_frames``), which also ends the
+        latch. Once a frame has been seen, an event that only repeats the
+        current value (it trails the unit's own push by seconds) changes
+        nothing, not even ``changed_at``. A late event that contradicts the
+        frame is still applied, and shows until the unit's next status push
+        (the status re-query interval, 5 min by default).
         """
         device = self._devices.get(device_id)
         if device is None:
@@ -2286,9 +2554,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
 
         if instance == "waterFullEvent":
             state = self._get_or_create_state(device_id)
-            state.water_full = bool(value)
-            self._water_full_changed_at[device_id] = dt_util.utcnow()
             _LOGGER.debug("Water tank full event for %s (%s): %s", device_id, sku, bool(value))
+            if device_id in self._tank_frames_seen and state.water_full == bool(value):
+                return
+            state.water_full = bool(value)
+            self._stamp_water_full(device_id)
             self.async_set_updated_data(self._states)
             return
 
@@ -2373,8 +2643,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
 
         Stamped on every ``waterFullEvent`` push and on every manual clear —
         exposed as the sensor's ``changed_at`` attribute so users can build
-        their own time-based automations. Returns None until an event or
-        clear has been seen.
+        their own time-based automations. On the H7150 a status frame stamps
+        it too, when the flag changes (``_note_tank_frame``). Returns None
+        until an event, a clear or a flag change has been seen.
 
         Args:
             device_id: Device identifier.
@@ -2383,6 +2654,36 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             UTC timestamp of the last event/clear, or None.
         """
         return self._water_full_changed_at.get(device_id)
+
+    def _stamp_water_full(self, device_id: str) -> None:
+        """Stamp ``changed_at`` now: an event, a clear or a frame changed the tank flag."""
+        self._water_full_changed_at[device_id] = dt_util.utcnow()
+        self._tank_stamp_provisional.discard(device_id)
+
+    def _note_tank_frame(self, device_id: str, was_full: bool | None, is_full: bool | None) -> None:
+        """Record an H7150 status frame that reported the bucket switch.
+
+        Stamps ``changed_at`` when the flag changes. The first value since
+        startup (``was_full`` None) gets only a provisional stamp, and only
+        when there is none yet: at a restart the connect-time status reply
+        usually lands before the sensor restores its last state, and
+        ``restore_water_full`` then puts back the restored time if the bucket
+        did not move. Without a restore (a new install) the first frame's
+        time stands.
+
+        Args:
+            device_id: Device identifier.
+            was_full: Tank flag before this frame.
+            is_full: Tank flag the frame reported.
+        """
+        self._tank_frames_seen.add(device_id)
+        if was_full is None:
+            if device_id not in self._water_full_changed_at:
+                self._water_full_changed_at[device_id] = dt_util.utcnow()
+                self._tank_stamp_provisional.add(device_id)
+        elif is_full != was_full:
+            self._stamp_water_full(device_id)
+            _LOGGER.debug("Water tank flag from status frame for %s: %s", device_id, is_full)
 
     @callback
     def clear_water_full(self, device_id: str) -> None:
@@ -2398,7 +2699,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         """
         state = self._get_or_create_state(device_id)
         state.water_full = False
-        self._water_full_changed_at[device_id] = dt_util.utcnow()
+        self._stamp_water_full(device_id)
         _LOGGER.debug("Water-tank-full alert cleared for %s (user action, #118)", device_id)
         self.async_set_updated_data(self._states)
 
@@ -2411,12 +2712,25 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         NOT notify listeners: this runs during entity add and the entity
         writes its own first state.
 
+        On the H7150 the connect-time status frame usually lands first and
+        leaves a provisional ``changed_at`` (``_note_tank_frame``). If it
+        matches the restored value the bucket did not move, so the restored
+        time (or none, as before the restart) replaces the provisional one;
+        otherwise the frame's time stands.
+
         Args:
             device_id: Device identifier.
             is_full: Restored alert state (True = tank full/pulled).
             changed_at: Restored ``changed_at`` timestamp, if it survived.
         """
         state = self._get_or_create_state(device_id)
+        if device_id in self._tank_stamp_provisional:
+            self._tank_stamp_provisional.discard(device_id)
+            if state.water_full == is_full:
+                if changed_at is not None:
+                    self._water_full_changed_at[device_id] = changed_at
+                else:
+                    self._water_full_changed_at.pop(device_id, None)
         if state.water_full is not None:
             return
         state.water_full = is_full
@@ -4432,10 +4746,24 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             state.brightness = normalize_reported_brightness(device.sku, state.brightness, device.brightness_range)
         if ceiling_fan:
             state.update_ceiling_fan_from_frames(self._op_frames_from(state_data))
+        # The H1811 projector reports each light and the bubble flow rate only
+        # in frames (#326).
+        if device is not None and device.sku.upper() in PTREAL_ONLY_SEGMENT_SKUS:
+            lights, flow, direction = parse_projector_status(self._op_frames_from(state_data))
+            state.projector_lights = {**state.projector_lights, **lights}
+            if flow is not None:
+                state.bubble_flow = flow
+            if direction is not None:
+                state.bubble_direction = direction
         # Ceiling lights (H1252 #223, H60A6) report main panel / ring on-off
         # only in an ``aa 30`` frame.
         if device is not None and device.sku.upper() in LIGHT_ZONE_FRAME_SKUS:
             state.update_light_zones_from_frames(self._op_frames_from(state_data))
+        # Sound projectors (H6093, #366) report their speaker volume, and
+        # whether the sound plays (#378), only in an ``aa 34`` frame.
+        if device is not None and device.supports_sound_volume:
+            state.update_sound_volume_from_frames(self._op_frames_from(state_data))
+            state.update_sound_from_frames(self._op_frames_from(state_data))
         # The H66A0 reports its mode in an ``aa 05`` frame; that real report
         # replaces HA's optimistic DreamView flag (issue #213).
         if device is not None and device.sku.upper() in DREAMVIEW_STATE_FROM_FRAMES_SKUS and device.supports_dreamview:
@@ -4446,16 +4774,29 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # Fork: scene-upload SKUs name their running scene in ``aa 05``.
         if device is not None:
             apply_scene_report(self, device, state, self._op_frames_from(state_data))
+        # Lights report the scene or DIY they run in the same frame, so one
+        # started in the Govee app or by the light's schedule shows up. A
+        # push inside the grace window of a command Home Assistant just sent
+        # may still describe the mode before it, so it is skipped.
+        if device is not None and self._reports_scene_mode(device) and not self._in_optimistic_grace(before):
+            self._apply_scene_mode_report(device, state, self._op_frames_from(state_data))
         if device is not None and device.supports_pump_state:
             frames = self._op_frames_from(state_data)
             state.update_pump_state_from_frames(frames)
             state.update_dehumidifier_mode_from_frames(frames)
-        # Frame-climate dehumidifiers (H7152, H7151 #283) carry live temperature/humidity
-        # only in these BLE-format status frames — no capability exists for
-        # either (issue #114 follow-up).
-        if device is not None and device.sku.upper() in FRAME_CLIMATE_DEHUMIDIFIER_SKUS:
-            if state.update_temperature_from_frames(self._op_frames_from(state_data)):
+        # Frame-climate dehumidifiers (H7152, H7151 #283, H7150) carry live
+        # temperature/humidity only in these BLE-format status frames — no
+        # capability exists for either (issue #114 follow-up).
+        climate_subtype = device.frame_climate_subtype if device is not None else None
+        if device is not None and climate_subtype is not None:
+            if state.update_temperature_from_frames(self._op_frames_from(state_data), climate_subtype):
                 self._store_frame_temperature_in_entity_unit(device_id, device.sku, state)
+        # The H7150 reports its bucket switch as a live flag in every status
+        # push, which both sets and clears the water-tank sensor; the OpenAPI
+        # waterFullEvent stays as the instant path when it arrives.
+        if device is not None and device.supports_tank_frame:
+            if state.update_water_full_from_frames(self._op_frames_from(state_data)):
+                self._note_tank_frame(device_id, before.water_full, state.water_full)
         # Smart outlets (H5086) carry live voltage/current/power/energy the
         # same way — no capability exists for any of it (issue #200).
         if device is not None and device.supports_power_monitoring:
@@ -4472,9 +4813,13 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # heating status and keep warm in frames.
         if device is not None and device.decodes_kettle_frames:
             self.kettles.on_push(device_id, state, state_data, self._op_frames_from(state_data))
+        elif device is not None and device.is_kettle:
+            # Other kettles (H717A): frames recorded for diagnostics, not decoded.
+            self.kettles.record_frames(device_id, self._op_frames_from(state_data))
         # H8120 ice makers carry their run state in ``sta.stc`` (#329).
         if device is not None and device.decodes_ice_maker_status:
             state.update_ice_maker_from_status(state_data.get("sta"))
+            state.update_ice_maker_from_frames(self._op_frames_from(state_data))
 
         if was_offline:
             device = self._devices.get(device_id)
@@ -4510,6 +4855,48 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         )
 
     @staticmethod
+    def _reports_scene_mode(device: GoveeDevice) -> bool:
+        """Whether a device's ``aa 05`` mode report is read for its scene / DIY state.
+
+        Limited to ``SCENE_STATE_FROM_FRAMES_SKUS``, the models whose frames were captured.
+        """
+        return (
+            device.sku.upper() in SCENE_STATE_FROM_FRAMES_SKUS
+            and device.is_light_device
+            and not device.is_group
+            and (device.supports_scenes or device.supports_diy_scenes)
+        )
+
+    def _apply_scene_mode_report(self, device: GoveeDevice, state: GoveeDeviceState, frames: list[bytes]) -> None:
+        """Apply a light's ``aa 05`` mode report to its scene / DIY state; never does I/O."""
+        device_id = device.device_id
+        state.update_scene_from_frames(
+            frames,
+            lambda code: self._resolve_reported_scene(device, code),
+            lambda diy_id: self._scene_cache.knows_diy(device_id, diy_id),
+        )
+
+    def _resolve_reported_scene(self, device: GoveeDevice, code: int) -> ReportedScene | None:
+        """The scene a light's reported BLE scene code names, or None when that cannot be told.
+
+        The code is looked up in the SKU's scene library (a fetch starts in
+        the background when one is due) and matched to the device's
+        Developer scene list, so the light shows its own effect name.
+        """
+        if not device.supports_scenes or not self._config_entry.options.get(CONF_ENABLE_SCENES, DEFAULT_ENABLE_SCENES):
+            return None
+        library = self._scene_library.get(device.sku)
+        scene = library.get(code) if library is not None else None
+        if scene is None:
+            return None
+        return match_developer_scene(scene, self._scene_cache.cached_scenes(device.device_id))
+
+    async def _async_fetch_scene_library(self, sku: str) -> dict[int, LibraryScene]:
+        """Fetch one SKU's scene library; the endpoint is public, so no account data is sent."""
+        async with GoveeAuthClient(hass=self.hass) as client:
+            return await client.fetch_scene_library(sku)
+
+    @staticmethod
     def _op_frames_from(state_data: dict[str, Any]) -> list[bytes]:
         """Decoded ``op.command`` frames the MQTT client attached as hex."""
         frames: list[bytes] = []
@@ -4521,6 +4908,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             except ValueError:
                 continue
         return frames
+
+    def _mqtt_is_kettle(self, device_id: str) -> bool:
+        """Whether an MQTT ``multiSync`` from this device is a kettle's state change."""
+        device = self._devices.get(device_id)
+        return device is not None and device.is_kettle
 
     @callback
     def _on_mqtt_connected(self) -> None:
@@ -4931,6 +5323,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # MQTT freshness. Captured before the skips below; it runs after the
         # cloud fetch so a slow UART read never delays the cloud state.
         h6104_readback_ids = [did for did, dev in pollable.items() if dev.sku == "H6104"]
+        hdmi_signal_ids = [did for did in pollable if self.supports_hdmi_signal(did)]
 
         # Devices a local transport has already reported on more recently than
         # one poll interval need no cloud read this cycle (see
@@ -4994,6 +5387,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
 
         # The throttled helper skips duplicate UART queries.
         await asyncio.gather(*(self._async_refresh_h6104_ble_status(did) for did in h6104_readback_ids))
+        self._async_schedule_hdmi_signal_reads(hdmi_signal_ids)
 
         # Process results. Held state handed back without a fresh cloud read
         # (a 429, a group, ...) is kept but is not a successful update: it
@@ -5491,6 +5885,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             self._mark_cached_result(device_id)
             return self._states.get(device_id) or GoveeDeviceState.create_empty(device_id)
 
+        # Bluetooth-only devices are not on the Developer API; a poll would only fail.
+        if device_id in self._ble_only_ids:
+            self._mark_cached_result(device_id)
+            return self._states.get(device_id) or GoveeDeviceState.create_empty(device_id)
+
         await self._async_refresh_h6104_ble_status(device_id)
         try:
             state = await self._api_client.get_device_state(device_id, device.sku)
@@ -5523,6 +5922,19 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                     state.brightness = existing_state.brightness
                     state.source = "optimistic"
                     state.last_optimistic_update = existing_state.last_optimistic_update
+                elif existing_state.power_state != state.power_state and self._lan_read_is_fresh(device_id):
+                    # The device itself answered over LAN within the last two
+                    # polls; the cloud's power report lags it after a change and
+                    # would flip the light back on for minutes (#345).
+                    _LOGGER.debug(
+                        "Keeping LAN power for %s over the cloud poll (API=%s LAN=%s)",
+                        device_id,
+                        state.power_state,
+                        existing_state.power_state,
+                    )
+                    state.power_state = existing_state.power_state
+                    state.brightness = existing_state.brightness
+                    state.source = existing_state.source
 
                 # Log state transitions from API for debugging stale-state issues
                 if existing_state.power_state != state.power_state:
@@ -5575,6 +5987,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                 if existing_state.last_scene_param_id is not None:
                     state.last_scene_param_id = existing_state.last_scene_param_id
 
+                # H1811 lights and flow come only from push frames (#326).
+                state.projector_lights = existing_state.projector_lights
+                state.bubble_flow = existing_state.bubble_flow
+                state.bubble_direction = existing_state.bubble_direction
+
                 # Heater state: keep the last known value only when the poll
                 # omits it (the API doesn't reliably return these); a polled
                 # value wins so changes made in the Govee app show up.
@@ -5586,7 +6003,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                     state.heater_thermostat = existing_state.heater_thermostat
                 if existing_state.device_temperature_unit is not None and state.device_temperature_unit is None:
                     state.device_temperature_unit = existing_state.device_temperature_unit
-                if device.decodes_kettle_frames:
+                if device.has_kettle_controls:
                     self.kettles.merge_poll(device_id, existing_state, state)
 
                 # Stand-alone thermometer/hygrometer readings (H5179, H5109,
@@ -5647,13 +6064,18 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                     state.presence = existing_state.presence
                 # Ice maker status (#329) comes only from pushes, and the poll
                 # returns "" for the work mode, so keep the last known values.
+                if device.decodes_ice_maker_status and not self._poll_reported_brightness(device_id):
+                    state.brightness = existing_state.brightness
                 if device.is_ice_maker:
                     for ice_field in (
+                        "ice_production_grams",
+                        "ice_cleaning_hours",
                         "ice_maker_run_state",
                         "ice_full",
                         "water_shortage",
                         "ice_bin_removed",
                         "ice_maker_off_reasons",
+                        "ice_nightlight_style",
                         "work_mode",
                         "mode_value",
                     ):
@@ -5674,6 +6096,13 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                     state.ceiling_fan_reverse = existing_state.ceiling_fan_reverse
                 if existing_state.ceiling_fan_swing is not None and state.ceiling_fan_swing is None:
                     state.ceiling_fan_swing = existing_state.ceiling_fan_swing
+                # Speaker volume and sound (H6093, #366, #378): push-only, never in the poll.
+                if existing_state.sound_volume is not None and state.sound_volume is None:
+                    state.sound_volume = existing_state.sound_volume
+                if existing_state.sound_playing is not None and state.sound_playing is None:
+                    state.sound_playing = existing_state.sound_playing
+                if existing_state.sound_id is not None and state.sound_id is None:
+                    state.sound_id = existing_state.sound_id
                 for toggle_instance, toggle_value in existing_state.toggles.items():
                     state.toggles.setdefault(toggle_instance, toggle_value)
 
@@ -5834,6 +6263,28 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         if state is not None:
             state.toggles[f"outlet{outlet_index + 1}"] = enabled
         self.async_set_updated_data(self._states)
+        return True
+
+    async def async_send_kettle_frames(self, device_id: str, frames: list[list[int]], command: DeviceCommand) -> bool:
+        """Send kettle command frames, in order, in one MQTT ptReal message (kettle/manager.py builds them).
+
+        No optimistic state: the kettle's push shows whether it took. On
+        success the kettle is followed up (cloud read and status query), and
+        the send is in the diagnostics command history with the frame.
+        """
+        device = self._devices.get(device_id)
+        if device is None:
+            return False
+        packets = [build_packet(data) for data in frames]
+        ok = await self._ble_manager.async_send_ble_packet(
+            device_id, device.sku, [encode_packet_base64(packet) for packet in packets]
+        )
+        detail = "ptReal " + " ".join(packet.hex() for packet in packets)
+        self._record_local_command(device_id, device.sku, "mqtt", command, delivered=ok, detail=detail)
+        if not ok:
+            return False
+        self._record_transport_send(device_id, "mqtt")
+        self.kettles.schedule_followup(device_id)
         return True
 
     async def async_send_fan_oscillation(self, device_id: str, enabled: bool) -> bool:
@@ -6046,12 +6497,28 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                 that is unavailable or failed to publish.
         """
         device = self._devices.get(device_id)
+        if device is not None and device.kettle_frame_layout == "h717a" and self._ble_manager.available:
+            # Selecting over the cloud also starts the H717A; its own frame does not.
+            frame = self.kettles.h717a_select_frame(device_id, command)
+            if frame is not None:
+                return await self.async_send_kettle_frames(device_id, [frame], command)
         if (
             isinstance(command, MusicModeCommand)
             and device is not None
             and getattr(device, "music_mode_requires_rgb", False) is True
         ):
             command = dataclasses.replace(command, rgb_required=True)
+        if isinstance(command, ColorTempCommand) and device is not None:
+            # The Platform API rejects the whole command ("Parameter value out of
+            # range") for a Kelvin outside the device's own range, and Home
+            # Assistant passes light.turn_on's color_temp_kelvin through as given:
+            # a light group whose members have other ranges, or a voice
+            # assistant's 2200 K "warm white" on a 2700-6500 K light.
+            kelvin_range = device.color_temp_range
+            if kelvin_range is not None:
+                kelvin = max(kelvin_range.min_kelvin, min(kelvin_range.max_kelvin, command.kelvin))
+                if kelvin != command.kelvin:
+                    command = dataclasses.replace(command, kelvin=kelvin)
         confirmer = self._command_confirmer
         # Before dispatch: a newer command makes a pending confirm stale, and
         # the confirm compares against the value from before this one (#245).
@@ -6176,6 +6643,22 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             ):
                 return await self._control_h8057_segment_color(device_id, device, command)
 
+            # These lights have no REST, LAN or direct-BLE segment path (#326).
+            if (
+                isinstance(command, (SegmentColorCommand, SegmentBrightnessCommand))
+                and device.sku.upper() in PTREAL_ONLY_SEGMENT_SKUS
+            ):
+                return await self._control_ptreal_only_segments(device_id, device, command)
+
+            # Masked ptReal frames, batched; on any failure the command goes
+            # on through the tiers below, ending at REST.
+            if (
+                isinstance(command, (SegmentColorCommand, SegmentBrightnessCommand))
+                and device.sku.upper() in PTREAL_BATCH_SEGMENT_SKUS
+                and await self._async_send_masked_segments(device_id, device, command)
+            ):
+                return True
+
             # BLE-first dispatch: if a BLE transport is available for this
             # device, try it before the cloud REST API. BLE is ~10x faster
             # (~50ms local vs ~500ms cloud) and works when internet is down.
@@ -6198,6 +6681,15 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                             name=f"govee_h6104_readback_{device_id}",
                         )
                     return True
+                if (
+                    device.sku == "H6604"
+                    and isinstance(command, ToggleCommand)
+                    and command.toggle_instance == INSTANCE_DREAMVIEW
+                    and command.enabled
+                ):
+                    # An attempted video write needs an ack. Do not hide its
+                    # failure behind a REST toggle that can be a no-op.
+                    return False
                 # BLE failed — fall through to LAN/MQTT/REST
 
             if (
@@ -6212,6 +6704,14 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                 raise HomeAssistantError(
                     translation_domain=DOMAIN,
                     translation_key="h6104_bluetooth_required",
+                )
+
+            if device_id in self._ble_only_ids:
+                # These IDs are absent from the cloud account; no REST/LAN/MQTT
+                # fallback can deliver an unsupported or unavailable BLE write.
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="bluetooth_only_unavailable",
                 )
 
             # LAN (UDP) control tier — sits between BLE and MQTT so precedence
@@ -6290,11 +6790,13 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             # answered on AWS IoT this session qualify: some firmware (H6163)
             # never listens there, and its commands would vanish (#198).
             # MQTT_COLOR_SKUS (#240) have no REST colour at all, so their colour
-            # goes over AWS IoT even with the control option off.
+            # goes over AWS IoT even with the control option off. The same holds
+            # for colour temperature on LOCAL_COLOR_TEMP_SKUS.
             if (
                 (
                     self._enable_mqtt_control
                     or (isinstance(command, ColorCommand) and device.sku.upper() in MQTT_COLOR_SKUS)
+                    or (isinstance(command, ColorTempCommand) and device.sku.upper() in LOCAL_COLOR_TEMP_SKUS)
                 )
                 and self.mqtt_connected
                 and not device.is_group
@@ -6502,6 +7004,312 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         self.async_set_updated_data(self._states)
         return rest_success
 
+    async def _control_ptreal_only_segments(
+        self, device_id: str, device: GoveeDevice, command: SegmentColorCommand | SegmentBrightnessCommand
+    ) -> bool:
+        """Set the colour or brightness of some lights of a ``PTREAL_ONLY_SEGMENT_SKUS`` device (#326)."""
+        count = PTREAL_ONLY_SEGMENT_SKUS[device.sku.upper()]
+        if not command.segment_indices or any(not 0 <= index < count for index in command.segment_indices):
+            _LOGGER.debug("Segment indices %s out of range for %s", command.segment_indices, device_id)
+            return False
+        if isinstance(command, SegmentColorCommand):
+            changes: dict[str, Any] = {"color": command.color}
+        else:
+            changes = {"brightness": max(0, min(100, command.brightness))}
+        await self._async_upload_projector(device_id, device, command, command.segment_indices, changes)
+        self._apply_optimistic_update(device_id, command)
+        self.async_set_updated_data(self._states)
+        return True
+
+    async def async_power_on_projector(self, device_id: str) -> bool:
+        """Power on a projector, sharing one command among concurrent callers (#326).
+
+        Each light entity needs the power on before its change shows, and a
+        scene or room turns them all on at once.
+
+        Returns:
+            True if the power command succeeded.
+        """
+        task = self._projector_power_on.get(device_id)
+        if task is None or task.done():
+            task = self._config_entry.async_create_background_task(
+                self.hass,
+                self.async_control_device(device_id, PowerCommand(power_on=True)),
+                name=f"govee_projector_power_{device_id}",
+            )
+            self._projector_power_on[device_id] = task
+        return await asyncio.shield(task)
+
+    async def async_set_bubble_flow(self, device_id: str, flow: int) -> bool:
+        """Set the bubble flow rate of an H1811 projector (#326).
+
+        Args:
+            device_id: Device identifier.
+            flow: Flow rate 0-100.
+
+        Returns:
+            False for a device without a bubble flow rate, else True once sent.
+
+        Raises:
+            HomeAssistantError: As for a per-light write.
+        """
+        device = self._devices.get(device_id)
+        if device is None or device.sku.upper() not in PTREAL_ONLY_SEGMENT_SKUS:
+            return False
+        flow = max(0, min(100, flow))
+        # The record is for diagnostics only: this command never goes to REST.
+        record = RangeCommand(range_instance="bubbleFlow", value=flow)
+        await self._async_upload_projector(device_id, device, record, (), {}, flow=flow)
+        self.async_set_updated_data(self._states)
+        return True
+
+    async def async_set_bubble_direction(self, device_id: str, direction: int) -> bool:
+        """Set the bubble direction of an H1811 projector (firmware 1.00.07+).
+
+        Args:
+            device_id: Device identifier.
+            direction: 1 rising, 0 sinking.
+
+        Returns:
+            False for a device without a bubble direction, else True once sent.
+
+        Raises:
+            HomeAssistantError: As for a per-light write.
+        """
+        device = self._devices.get(device_id)
+        if device is None or device.sku.upper() not in PTREAL_ONLY_SEGMENT_SKUS:
+            return False
+        # The record is for diagnostics only: this command never goes to REST.
+        record = RangeCommand(range_instance="bubbleDirection", value=direction)
+        await self._async_upload_projector(device_id, device, record, (), {}, direction=direction)
+        self.async_set_updated_data(self._states)
+        return True
+
+    async def _async_upload_projector(
+        self,
+        device_id: str,
+        device: GoveeDevice,
+        command: DeviceCommand,
+        indices: tuple[int, ...],
+        changes: dict[str, Any],
+        *,
+        flow: int | None = None,
+        direction: int | None = None,
+    ) -> None:
+        """Add a change to the device's next upload and wait for it to go out.
+
+        Changes made within ``PROJECTOR_BATCH_SECONDS``, or while an earlier
+        upload is still going out, share one upload and its outcome.
+
+        Raises:
+            HomeAssistantError: As for :meth:`_async_send_projector_batch`.
+        """
+        batch = self._projector_batches.get(device_id)
+        if batch is None:
+            batch = self._projector_batches[device_id] = _ProjectorBatch()
+            # Tied to the entry, so an unload cancels it before it can publish.
+            batch.task = self._config_entry.async_create_background_task(
+                self.hass,
+                self._async_send_projector_batch(device_id, device, batch),
+                name=f"govee_projector_upload_{device_id}",
+            )
+        for index in indices:
+            batch.changes.setdefault(index, {}).update(changes)
+        if flow is not None:
+            batch.flow = flow
+        if direction is not None:
+            batch.direction = direction
+        batch.commands.append(command)
+        assert batch.task is not None
+        # One caller being cancelled must not drop the others' changes.
+        await asyncio.shield(batch.task)
+
+    async def _async_send_projector_batch(self, device_id: str, device: GoveeDevice, batch: _ProjectorBatch) -> None:
+        """Upload every light and the flow rate with the batch's changes applied.
+
+        The projector has no single-light write, so the lights not being
+        changed are sent as last known. The per-device lock covers reading and
+        updating that cache, so successive uploads add up. The publish is not
+        acknowledged: returning means it was sent.
+
+        Raises:
+            HomeAssistantError: The current lights are unknown, or the AWS IoT
+                passthrough is down or refused the publish. There is no fallback.
+        """
+        await asyncio.sleep(PROJECTOR_BATCH_SECONDS)
+        count = PTREAL_ONLY_SEGMENT_SKUS[device.sku.upper()]
+        async with self._segment_locks.setdefault(device_id, asyncio.Lock()):
+            # Closed only now: changes made while waiting for the lock still join.
+            del self._projector_batches[device_id]
+            sent = False
+            if self._ble_manager.available:
+                # Flow and direction arrive in the same report.
+                need_settings = batch.flow is None or batch.direction is None
+                if not await self._async_wait_for_projector_lights(device_id, count, need_settings=need_settings):
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="projector_state_unknown",
+                        translation_placeholders={"device": device.name},
+                    )
+                state = self._states[device_id]
+                lights = dict(state.projector_lights)
+                bubble = BUBBLE_LIGHT_SEGMENT_INDEX.get(device.sku.upper())
+                for index, changes in batch.changes.items():
+                    light = dataclasses.replace(lights[index], **changes)
+                    if (
+                        index == bubble
+                        and "color" in changes
+                        and min(light.color.as_tuple) >= BUBBLE_LIGHT_WHITE_MIN_CHANNEL
+                    ):
+                        light = dataclasses.replace(light, color=RGBColor(255, 255, 255))
+                    lights[index] = light
+                if batch.flow is not None:
+                    flow_sent = batch.flow
+                else:
+                    # Still unreported after asking (as while a scene runs):
+                    # 50 is the app's mid value.
+                    flow_sent = 50 if state.bubble_flow is None else state.bubble_flow
+                direction = batch.direction if batch.direction is not None else state.bubble_direction
+                frames = build_projector_frames(
+                    lights, flow_sent, DIRECTION_RISING if direction is None else direction
+                )
+                sent = await self._ble_manager.async_send_ble_packet(
+                    device_id, device.sku, [encode_packet_base64(frame) for frame in frames]
+                )
+
+            for command in batch.commands:
+                self._record_local_command(
+                    device_id, device.sku, "mqtt", command, delivered=sent, detail="ptReal projector upload"
+                )
+            if not sent:
+                self._record_transport_failure(device_id, "mqtt", "segment_passthrough_failed")
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="segment_passthrough_required",
+                    translation_placeholders={"device": device.name},
+                )
+
+            state = self._states[device_id]
+            # Only what this upload changed: a whole-projector colour or a status
+            # report may have updated the rest while it was being published.
+            state.projector_lights = {
+                **state.projector_lights,
+                **{index: lights[index] for index in batch.changes},
+            }
+            if batch.flow is not None or state.bubble_flow is None:
+                state.bubble_flow = flow_sent
+            # Only a chosen direction: a defaulted one proves nothing about
+            # whether the firmware has the setting.
+            if batch.direction is not None:
+                state.bubble_direction = batch.direction
+            self._record_transport_send(device_id, "mqtt")
+
+    async def _async_wait_for_projector_lights(self, device_id: str, count: int, *, need_settings: bool) -> bool:
+        """Wait for every light, and the bubble settings if needed, asking the projector for its status if unknown.
+
+        Returns:
+            True once every light is known. The flow rate and direction may
+            still be unknown: the projector does not report them in every mode.
+        """
+
+        def known() -> bool:
+            state = self._states.get(device_id)
+            return state is not None and len(state.projector_lights) >= count
+
+        def complete() -> bool:
+            return known() and (not need_settings or self._states[device_id].bubble_flow is not None)
+
+        if complete():
+            return True
+        await self.async_request_status(device_id, user=True)
+        for _ in range(PROJECTOR_STATUS_WAIT_STEPS):
+            if complete():
+                return True
+            await asyncio.sleep(PROJECTOR_STATUS_WAIT_STEP_SECONDS)
+        return known()
+
+    async def _async_send_masked_segments(
+        self, device_id: str, device: GoveeDevice, command: SegmentColorCommand | SegmentBrightnessCommand
+    ) -> bool:
+        """Add a segment change to the device's next ptReal message and wait for it to go out.
+
+        Returns:
+            True once sent. False when neither LAN nor the AWS IoT passthrough
+            can carry it, the device is a group, an index does not fit the mask
+            or the send failed, so the caller can use REST instead.
+        """
+        indices = command.segment_indices
+        formats = _SEGMENT_FRAMES[PTREAL_BATCH_SEGMENT_SKUS[device.sku.upper()]]
+        if (
+            device.is_group
+            or not indices
+            or any(not 0 <= index < formats.max_index for index in indices)
+            or not (self._ble_manager.available or self._lan_ptreal_ip(device_id, device) is not None)
+        ):
+            return False
+        batch = self._segment_batches.get(device_id)
+        if batch is None:
+            batch = self._segment_batches[device_id] = _SegmentBatch()
+            # Tied to the entry, so an unload cancels it before it can send.
+            batch.task = self._config_entry.async_create_background_task(
+                self.hass,
+                self._async_publish_segment_batch(device_id, device, batch),
+                name=f"govee_segment_batch_{device_id}",
+            )
+        for index in indices:
+            if isinstance(command, SegmentColorCommand):
+                batch.colors[index] = command.color
+            else:
+                batch.levels[index] = max(0, min(100, command.brightness))
+        batch.commands.append(command)
+        assert batch.task is not None
+        # One caller being cancelled must not drop the others' changes.
+        return await asyncio.shield(batch.task)
+
+    async def _async_publish_segment_batch(self, device_id: str, device: GoveeDevice, batch: _SegmentBatch) -> bool:
+        """Send a batch as one frame per distinct colour, then one per distinct brightness.
+
+        Over LAN when healthy (unacknowledged, like ``async_send_raw_ptreal``),
+        else the AWS IoT passthrough.
+        """
+        await asyncio.sleep(SEGMENT_BATCH_SECONDS)
+        # Closed before the lock: changes made while an earlier message goes out start the next batch.
+        del self._segment_batches[device_id]
+        colors: dict[tuple[int, int, int], int] = {}
+        for index, color in batch.colors.items():
+            colors[color.as_tuple] = colors.get(color.as_tuple, 0) | 1 << index
+        levels: dict[int, int] = {}
+        for index, level in batch.levels.items():
+            levels[level] = levels.get(level, 0) | 1 << index
+        formats = _SEGMENT_FRAMES[PTREAL_BATCH_SEGMENT_SKUS[device.sku.upper()]]
+        frames = [build_packet(formats.color(RGBColor(*rgb), mask)) for rgb, mask in colors.items()] + [
+            build_packet(formats.brightness(level, mask)) for level, mask in levels.items()
+        ]
+        encoded = [encode_packet_base64(frame) for frame in frames]
+
+        transport: Literal["lan", "mqtt"] = "lan"
+        sent = False
+        async with self._segment_locks.setdefault(device_id, asyncio.Lock()):
+            lan_ip = self._lan_ptreal_ip(device_id, device)
+            if lan_ip is not None and self._lan_client is not None:
+                sent = await self._lan_client.async_send_command(lan_ip, "ptReal", {"command": encoded})
+                if not sent:
+                    self._record_transport_failure(device_id, "lan", "send_failed")
+            if not sent and self._ble_manager.available:
+                transport = "mqtt"
+                sent = await self._ble_manager.async_send_ble_packet(device_id, device.sku, encoded)
+        for command in batch.commands:
+            self._record_local_command(
+                device_id, device.sku, transport, command, delivered=sent, detail="ptReal segment batch"
+            )
+        if not sent:
+            return False
+        self._record_transport_send(device_id, transport)
+        for command in batch.commands:
+            self._apply_optimistic_update(device_id, command)
+        self.async_set_updated_data(self._states)
+        return True
+
     async def _dispatch_segment_command(
         self,
         device_id: str,
@@ -6557,7 +7365,8 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         within-tolerance (brightness) match. Anything that cannot be confirmed —
         LAN disabled, a group / numeric id, an uncorrelated device, an
         unavailable LAN read-health, a write-suppression cooldown, a non-LAN
-        command, a failed send, no reply, or a value mismatch — returns ``False``
+        command, a failed send, no reply, or a value mismatch that a single
+        re-read after ``LAN_WRITE_CONFIRM_RETRY_DELAY`` does not clear (#347) — returns ``False``
         so the caller falls through to MQTT/REST, which re-applies the optimistic
         state and actually delivers the write. A device is therefore never
         stranded on a LAN write the firmware ignored.
@@ -6803,7 +7612,25 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             )
             return False
 
-        if not self._lan_write_confirmed(device, command, reply):
+        confirmed = self._lan_write_confirmed(device, command, reply)
+        if not confirmed:
+            # [8.5] Lagging readback (#347): the device answered but still
+            #     reports its pre-command value (H61E6 COB strips echo the old
+            #     power state for a moment). Re-read once after a short pause
+            #     before treating it as a miss, so a slow-to-update controller
+            #     does not trip write suppression on every few toggles. Skipped
+            #     when the LAN client went away during the pause (teardown or
+            #     LAN shut down); a silent or still-mismatching re-read falls to
+            #     the mismatch path below, exactly as a first-read mismatch did.
+            await asyncio.sleep(LAN_WRITE_CONFIRM_RETRY_DELAY)
+            client = self._lan_client
+            if client is not None:
+                retry = await client.async_read_one(ip, LAN_WRITE_CONFIRM_TIMEOUT)
+                if retry is not None and self._lan_write_confirmed(device, command, retry):
+                    reply = retry
+                    confirmed = True
+
+        if not confirmed:
             # The device ANSWERED — so LAN is alive — but reports a value other
             # than the one we sent. This is almost always power-on reporting lag
             # (the controller briefly echoes its pre-command state), NOT a
@@ -7008,6 +7835,80 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         """Whether the user opted in to H6104 Bluetooth control and readback."""
         return self._config_entry.options.get(CONF_ENABLE_H6104_BLE, DEFAULT_ENABLE_H6104_BLE) is True
 
+    def supports_hdmi_signal(self, device_id: str) -> bool:
+        """An H6604 (not a group) while the owner has turned on the HDMI signal option."""
+        device = self._devices.get(device_id)
+        if device is None or device.sku != "H6604" or device.is_group:
+            return False
+        return self._config_entry.options.get(CONF_ENABLE_H6604_HDMI_SIGNAL, DEFAULT_ENABLE_H6604_HDMI_SIGNAL) is True
+
+    def hdmi_signal(self, device_id: str) -> bool | None:
+        """Last HDMI signal flag received from the box, or None before the first reply."""
+        sample = self._hdmi_signal.get(device_id)
+        return sample[0] if sample is not None else None
+
+    def hdmi_signal_available(self, device_id: str) -> bool:
+        """Bluetooth can reach the box and the last reading is recent enough to trust.
+
+        Only Bluetooth carries this reading, so cloud reachability doesn't count.
+        A reading older than three poll intervals (at least five minutes) is
+        dropped to unavailable rather than shown as current.
+        """
+        health = self._transport.get(device_id, "ble")
+        if health is None or not health.is_available:
+            return False
+        sample = self._hdmi_signal.get(device_id)
+        if sample is None:
+            return True
+        poll = self.update_interval.total_seconds() if self.update_interval is not None else 60.0
+        return (dt_util.utcnow() - sample[1]).total_seconds() <= max(3 * poll, 300.0)
+
+    def _apply_h6604_hdmi_signal(self, device_id: str, signal: bool) -> None:
+        """Store a received HDMI signal flag (read reply or device notification)."""
+        if not self.supports_hdmi_signal(device_id):
+            return
+        was_available = self.hdmi_signal_available(device_id)
+        previous = self.hdmi_signal(device_id)
+        # A valid reply is data received over Bluetooth: it may restore BLE
+        # health, but never touches the write back-off.
+        self._record_transport_success(device_id, "ble")
+        self._hdmi_signal[device_id] = (signal, dt_util.utcnow())
+        if (previous is not signal or not was_available) and self.data is not None:
+            self.async_update_listeners()
+
+    def _async_schedule_hdmi_signal_reads(self, device_ids: list[str]) -> None:
+        """Start this cycle's reads in the background so they never hold up the poll."""
+        if not device_ids or (self._hdmi_read_task is not None and not self._hdmi_read_task.done()):
+            return
+        self._hdmi_read_task = self._config_entry.async_create_background_task(
+            self.hass,
+            self._async_read_hdmi_signals(device_ids),
+            "govee_h6604_hdmi_signal",
+        )
+
+    async def _async_read_hdmi_signals(self, device_ids: list[str]) -> None:
+        before = {did: self.hdmi_signal_available(did) for did in device_ids}
+        await asyncio.gather(*(self._async_refresh_h6604_hdmi_signal(did) for did in device_ids))
+        # A reading that went stale without a reply must show as unavailable;
+        # changed values were already published as they arrived.
+        if self.data is not None and any(self.hdmi_signal_available(did) != was for did, was in before.items()):
+            self.async_update_listeners()
+
+    async def _async_refresh_h6604_hdmi_signal(self, device_id: str) -> None:
+        """Best-effort HDMI signal read on the existing poll cadence; never raises."""
+        if not self.supports_hdmi_signal(device_id):
+            return
+        client = self._ble_devices.get(device_id)
+        if client is None or not self._ble_write_eligible(device_id):
+            return
+        try:
+            async with asyncio.timeout(15):
+                await client.async_read_hdmi_signal()
+        except Exception as err:
+            # A missed read is missing data, not a transport failure: it must
+            # not start the write back-off that video commands depend on.
+            _LOGGER.debug("H6604 HDMI signal read failed for %s: %s: %s", device_id, type(err).__name__, err)
+
     async def _async_refresh_h6104_ble_status(self, device_id: str, *, force: bool = False) -> None:
         """Best-effort status reads on commands and the existing poll cadence."""
         device = self._devices.get(device_id)
@@ -7061,9 +7962,17 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         health = self._transport.get(device_id, "ble")
         if self._h6104_idle_reconnect_eligible(device_id):
             return True
+        # Presence is authoritative for static-advert SKUs in both directions:
+        # it permits retry after backoff and rejects a recently unplugged box.
+        device = self._devices.get(device_id)
+        if device is not None and device.sku in BLE_STATIC_ADVERT_SKUS:
+            client = self._ble_devices.get(device_id)
+            return client is not None and (client.is_connected is True or self._ble_address_present(device_id))
         if health is not None and health.last_failure_reason == "stale_advertisement":
             client = self._ble_devices.get(device_id)
             if client is not None and client.supports_readback is True and client.is_connected is True:
+                return True
+            if self._ble_address_present(device_id):
                 return True
         return health is not None and health.is_available
 
@@ -7106,6 +8015,8 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         device = self._devices.get(device_id)
         ble_sku = device.sku if device is not None else "unknown"
         detail = None
+        if ble_sku in BLE_COLOR_VIDEO_ONLY_SKUS and isinstance(command, (PowerCommand, BrightnessCommand)):
+            return False
 
         try:
             if isinstance(command, PowerCommand):
@@ -7124,6 +8035,13 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                     command.color.g,
                     command.color.b,
                 )
+            elif (
+                isinstance(command, ToggleCommand)
+                and command.toggle_instance == INSTANCE_DREAMVIEW
+                and command.enabled
+                and ble_sku == "H6604"
+            ):
+                await ble_device.set_video_mode()
             elif isinstance(command, MusicModeCommand) and ble_sku == "H6104":
                 if command.auto_color != 1 or command.music_mode not in (3, 4, 5, 6):
                     return False
@@ -7436,17 +8354,33 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             _LOGGER.error("Unknown device for DreamView: %s", device_id)
             return False
 
+        if device_id in self._ble_only_ids and not self._ble_write_eligible(device_id):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="bluetooth_only_unavailable",
+            )
+
         if (
             device.sku == "H6104"
             and self._config_entry.options.get(CONF_ENABLE_H6104_BLE, DEFAULT_ENABLE_H6104_BLE) is True
         ):
             return await self.async_control_device(device_id, create_dreamview_command(enabled))
 
+        if (
+            enabled
+            and device.sku == "H6604"
+            and device_id in self._ble_devices
+            and self._ble_write_eligible(device_id)
+        ):
+            return await self.async_control_device(device_id, create_dreamview_command(True))
+
         # Try REST API first (works for HTTP-capable devices like H6097), except
         # on SKUs that accept the toggle and ignore it (issue #213), and except
         # for OFF on SKUs that accept OFF but stay in video mode (issue #220).
-        skip_rest = device.sku.upper() in PTREAL_DREAMVIEW_SKUS or (
-            not enabled and device.sku.upper() in DREAMVIEW_OFF_VIA_COLOUR_SKUS
+        skip_rest = (
+            device_id in self._ble_only_ids
+            or device.sku.upper() in PTREAL_DREAMVIEW_SKUS
+            or (not enabled and device.sku.upper() in DREAMVIEW_OFF_VIA_COLOUR_SKUS)
         )
         if not skip_rest:
             try:
@@ -7629,6 +8563,104 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
 
         return success
 
+    async def async_set_ripple_light(
+        self,
+        device_id: str,
+        *,
+        rgb: RGBColor | None = None,
+        brightness: int | None = None,
+        kelvin: int | None = None,
+    ) -> bool:
+        """Set the ripple light's colour or colour temperature and/or brightness (``RIPPLE_LIGHT_SKUS``).
+
+        The frames go together in one ptReal message, over LAN when healthy,
+        else the AWS IoT passthrough. Nothing reads them back.
+
+        Returns:
+            True if the frames were sent (or there was nothing to send).
+        """
+        device = self._devices.get(device_id)
+        if device is None or not device.supports_ripple_light:
+            _LOGGER.debug("Ripple light colour is not supported on %s", device_id)
+            return False
+        frames: list[bytes] = []
+        if rgb is not None:
+            frames.append(bytes(build_ripple_color_ptreal(rgb)))
+        elif kelvin is not None:
+            kelvin = max(PTREAL_ZONE_MIN_KELVIN, min(PTREAL_ZONE_MAX_KELVIN, int(kelvin)))
+            r, g, b = color_util.color_temperature_to_rgb(kelvin)
+            white = RGBColor(r=round(r), g=round(g), b=round(b))
+            frames.append(bytes(build_ripple_color_ptreal(white, kelvin)))
+        if brightness is not None:
+            frames.append(bytes(build_ripple_brightness_ptreal(brightness)))
+        if not frames:
+            return True
+        return await self.async_send_raw_ptreal(device_id, frames)
+
+    async def async_set_side_light(
+        self,
+        device_id: str,
+        *,
+        rgb: RGBColor | None = None,
+        brightness: int | None = None,
+        kelvin: int | None = None,
+    ) -> bool:
+        """Set every side-light segment's colour or colour temperature and/or brightness (``SIDE_LIGHT_SKUS``).
+
+        The segment frames with all segments in the mask, sent together in one
+        ptReal message, over LAN when healthy, else the AWS IoT passthrough.
+
+        Returns:
+            True if the frames were sent (or there was nothing to send).
+        """
+        device = self._devices.get(device_id)
+        if device is None or not device.supports_side_light:
+            _LOGGER.debug("Side light is not supported on %s", device_id)
+            return False
+        mask = (1 << max(1, min(16, device.segment_count or 8))) - 1
+        frames: list[bytes] = []
+        if rgb is not None:
+            frames.append(bytes(build_side_light_color_ptreal(rgb, mask)))
+        elif kelvin is not None:
+            kelvin = max(PTREAL_ZONE_MIN_KELVIN, min(PTREAL_ZONE_MAX_KELVIN, int(kelvin)))
+            r, g, b = color_util.color_temperature_to_rgb(kelvin)
+            white = RGBColor(r=round(r), g=round(g), b=round(b))
+            frames.append(bytes(build_side_light_color_ptreal(white, mask, kelvin)))
+        if brightness is not None:
+            frames.append(bytes(build_side_light_brightness_ptreal(brightness, mask)))
+        if not frames:
+            return True
+        return await self.async_send_raw_ptreal(device_id, frames)
+
+    async def async_set_bottom_light(
+        self,
+        device_id: str,
+        *,
+        brightness: int | None = None,
+        kelvin: int | None = None,
+    ) -> bool:
+        """Set the bottom light's colour temperature and/or brightness (``BOTTOM_LIGHT_SKUS``).
+
+        White only: no colour frame exists, and the temperature is clamped to
+        2700-6500 K. The frames go together in one ptReal message, over LAN
+        when healthy, else the AWS IoT passthrough. Nothing reads them back.
+
+        Returns:
+            True if the frames were sent (or there was nothing to send).
+        """
+        device = self._devices.get(device_id)
+        if device is None or not device.supports_bottom_light:
+            _LOGGER.debug("Bottom light is not supported on %s", device_id)
+            return False
+        frames: list[bytes] = []
+        if kelvin is not None:
+            frames.append(bytes(build_bottom_color_temp_ptreal(kelvin)))
+        if brightness is not None:
+            frames.append(bytes(build_bottom_brightness_ptreal(brightness)))
+        if not frames:
+            return True
+        return await self.async_send_raw_ptreal(device_id, frames)
+
     async def async_set_ripple_flow(self, device_id: str, speed: int) -> bool:
         """Set the ripple light's flow speed (0-100) on a ``RIPPLE_FLOW_SKUS`` lamp.
 
@@ -7644,6 +8676,96 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             _LOGGER.debug("Ripple flow is not supported on %s", device_id)
             return False
         return await self.async_send_raw_ptreal(device_id, bytes(build_ripple_flow_ptreal(speed)))
+
+    async def async_set_sound_volume(self, device_id: str, volume: int) -> bool:
+        """Set the speaker volume (1-100) on a ``SOUND_VOLUME_SKUS`` device.
+
+        The Platform API has no capability for it, so the app's ptReal frame
+        goes over LAN when healthy, else the AWS IoT passthrough. The device
+        reports the new value in its next ``aa 34`` push frame; until then
+        the state holds the value sent.
+
+        Args:
+            device_id: Device identifier.
+            volume: Volume in percent; clamped to 1-100.
+
+        Returns:
+            True if the frame was sent.
+        """
+        device = self._devices.get(device_id)
+        if device is None or not device.supports_sound_volume:
+            _LOGGER.debug("Sound volume is not supported on %s", device_id)
+            return False
+        frame = build_sound_volume_ptreal(volume)
+        if not await self.async_send_raw_ptreal(device_id, bytes(frame)):
+            return False
+        if (state := self._states.get(device_id)) is not None:
+            state.sound_volume = frame[2]
+            self.async_update_listeners()
+        return True
+
+    async def async_set_sound(self, device_id: str, enabled: bool) -> bool:
+        """Start or stop the sound of a ``SOUND_VOLUME_SKUS`` device; the light keeps running (#378).
+
+        A start needs a sound id: the running scene's, or the last one heard
+        playing (``state.sound_id``). The frame goes over LAN when healthy,
+        else the AWS IoT passthrough, and the next ``aa 34`` push frame
+        confirms the result.
+
+        Args:
+            device_id: Device identifier.
+            enabled: True to start the sound, False to stop it.
+
+        Returns:
+            True if the frame was sent; False also when no sound is known to start.
+        """
+        device = self._devices.get(device_id)
+        state = self._states.get(device_id)
+        if device is None or state is None or not device.supports_sound_volume:
+            _LOGGER.debug("Sound is not supported on %s", device_id)
+            return False
+        if enabled and not state.sound_id:
+            _LOGGER.debug("No sound to start on %s", device_id)
+            return False
+        frame = build_sound_play_ptreal(state.sound_id if enabled else None)
+        if not await self.async_send_raw_ptreal(device_id, bytes(frame)):
+            return False
+        state.sound_playing = enabled
+        self.async_update_listeners()
+        return True
+
+    async def async_set_side_switch(self, device_id: str, side: str, enabled: bool) -> bool:
+        """Switch the left or right side of a ``SIDE_SWITCH_SKUS`` light (#355).
+
+        One ``33 33`` frame carries both sides, so the other side's value is
+        resent from ``state.toggles`` (on until one is set or restored). The
+        frame goes over LAN when healthy, else the AWS IoT passthrough.
+        Nothing reads the sides back, so the result is kept optimistically.
+
+        Args:
+            device_id: Device identifier.
+            side: ``TOGGLE_LEFT_SIDE`` or ``TOGGLE_RIGHT_SIDE``.
+            enabled: True to light that side.
+
+        Returns:
+            True if the frame was sent.
+        """
+        device = self._devices.get(device_id)
+        state = self._states.get(device_id)
+        if device is None or state is None or not device.supports_side_switch:
+            _LOGGER.debug("Side switch is not supported on %s", device_id)
+            return False
+        if side not in (TOGGLE_LEFT_SIDE, TOGGLE_RIGHT_SIDE):
+            _LOGGER.debug("Unknown side %s for %s", side, device_id)
+            return False
+        sides = {key: state.toggles.get(key, True) for key in (TOGGLE_LEFT_SIDE, TOGGLE_RIGHT_SIDE)}
+        sides[side] = enabled
+        frame = build_side_switch_ptreal(left=sides[TOGGLE_LEFT_SIDE], right=sides[TOGGLE_RIGHT_SIDE])
+        if not await self.async_send_raw_ptreal(device_id, bytes(frame)):
+            return False
+        state.toggles.update(sides)
+        self.async_set_updated_data(self._states)
+        return True
 
     async def async_send_raw_ptreal(self, device_id: str, frame: bytes | list[bytes]) -> bool:
         """Send raw ptReal BLE frame(s) to a device (developer/debug aid).
@@ -7730,11 +8852,19 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
     def _lan_ptreal_ip(self, device_id: str, device: GoveeDevice) -> str | None:
         """Return the LAN IP to carry a raw ptReal write, or None to use AWS IoT.
 
-        Same gates as a LAN control write: LAN client up, a correlated
-        non-group device, read-proven LAN health (or a write-only override)
-        and no active write suppression.
+        Same gates as a LAN control write (LAN client up, a correlated
+        non-group device, read-proven LAN health or a write-only override),
+        except write suppression. Suppression (#57) skips the confirm-read
+        wait after unconfirmed control writes; a ptReal write never waits for
+        a confirm, and an animation's frames legitimately differ from what a
+        confirm read expects. Honoring it sent every frame to AWS IoT for the
+        whole 300 s cooldown, where an account without device topics drops
+        them ("No device topic available"). SKUs in ``LAN_PTREAL_EXCLUDED_SKUS``
+        always use AWS IoT (#346).
         """
         if self._lan_client is None or device.is_group or looks_like_group_id(device_id):
+            return None
+        if device.sku.upper() in LAN_PTREAL_EXCLUDED_SKUS:
             return None
         info = self._lan_devices.get(device_id)
         if info is None:
@@ -7743,8 +8873,6 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             health = self._transport.get(device_id, "lan")
             if health is None or not health.is_available:
                 return None
-        if self._lan_writes_suppressed(device_id):
-            return None
         return info.ip
 
     @staticmethod
@@ -7790,13 +8918,15 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             if isinstance(command, (ColorCommand, ColorTempCommand)):
                 state.dreamview_enabled = False
                 state.music_mode_enabled = False
-        # H7175: kettle power, targets and modes (the heater's targetTemperature
+        # Kettles: power, targets and modes (the heater's targetTemperature
         # too is a TemperatureSettingCommand, but heaters are not kettles).
         if isinstance(command, (PowerCommand, TemperatureSettingCommand, WorkModeCommand)):
             device = self._devices.get(device_id)
-            if device is not None and device.decodes_kettle_frames:
+            if device is not None and device.has_kettle_controls:
                 self.kettles.apply_command(device_id, state, command)
                 return
+
+        self._track_projector_lights(device_id, state, command)
 
         if isinstance(command, PowerCommand):
             state.apply_optimistic_power(command.power_on)
@@ -7874,12 +9004,33 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                 # entity reading state.toggles agrees with the one that wrote
                 # it, and a later push or poll can still overwrite it.
                 state.toggles[command.toggle_instance] = command.enabled
-                # Lamps that never light some parts together (H60B0: bottom
-                # vs ripple) switch the other group off themselves;
-                # mirror that so those switches do not stay "on".
+                # Lamps that light only so many parts at once (H60B0: any two
+                # of three) switch one off themselves when another comes on;
+                # mirror that so its entity does not stay "on".
                 if command.enabled and device is not None:
-                    for other in device.light_toggles_turned_off_by(command.toggle_instance):
+                    lit = [toggle for toggle, on in state.toggles.items() if on]
+                    other = device.light_toggle_turned_off_by(command.toggle_instance, lit)
+                    if other is not None:
                         state.toggles[other] = False
+
+    def _track_projector_lights(self, device_id: str, state: GoveeDeviceState, command: DeviceCommand) -> None:
+        """Keep the cached H1811 lights true to a whole-device command (#326).
+
+        The next per-light write uploads every light, so a stale cache would
+        undo this command on the others. A colour sets them all and leaves
+        their brightness; a scene or snapshot changes them in ways only the
+        projector's next status report can tell.
+        """
+        device = self._devices.get(device_id)
+        if device is None or device.sku.upper() not in PTREAL_ONLY_SEGMENT_SKUS:
+            return
+        if isinstance(command, ColorCommand):
+            state.projector_lights = {
+                index: dataclasses.replace(light, color=command.color)
+                for index, light in state.projector_lights.items()
+            }
+        elif isinstance(command, (SceneCommand, DIYSceneCommand, SnapshotCommand)):
+            state.projector_lights = {}
 
     async def async_get_scenes(
         self,
@@ -7910,6 +9061,31 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         scenes = await self.async_get_scenes(device_id, refresh=True) if device.supports_scenes else []
         diy_scenes = await self.async_get_diy_scenes(device_id, refresh=True) if device.supports_diy_scenes else []
         async_dispatcher_send(self.hass, scenes_refreshed_signal(device_id), scenes, diy_scenes)
+
+    async def async_prepare_scene_cache(
+        self,
+        store: Store[dict[str, Any]],
+        *,
+        enable_scenes: bool,
+        enable_diy_scenes: bool,
+        timeout: float,
+    ) -> int:
+        """Load the saved scene lists, then fetch every device's lists at once.
+
+        Runs before the platforms start, so the light and select setup find the
+        lists in the cache instead of asking the cloud one device after the
+        other (issue #330). Prefetch jobs run as the entry's background tasks,
+        so they end with the entry; returns the number not done by ``timeout``.
+        """
+        self._scene_cache.attach_store(store)
+        await self._scene_cache.async_load_persisted()
+        return await self._scene_cache.async_prefetch(
+            self._devices.values(),
+            enable_scenes=enable_scenes,
+            enable_diy_scenes=enable_diy_scenes,
+            timeout=timeout,
+            create_task=lambda coro, name: self._config_entry.async_create_background_task(self.hass, coro, name),
+        )
 
     async def _probe_account_diys(self, device_id: str, device: GoveeDevice) -> list[AccountDiy] | None:
         """List the account's DIY scenes for a device; None when it cannot be asked.
@@ -7967,10 +9143,16 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # HDMI sync boxes (e.g., H6604 AI Sync Box) have no meaningful "static
         # color" to restore — their default mode is video sync of the live HDMI
         # feed. Sending ColorCommand(white) here would lock the device into
-        # manual color mode and lose the sync (issue #48: "Setting DIY scene
-        # to none just leaves a flat white image"). Re-selecting the HDMI
-        # source forces the device back into Video Sync.
+        # manual color mode and lose the sync (issue #48). Prefer H6604's
+        # verified video opcode when BLE is eligible; otherwise preserve the
+        # historical HDMI-source fallback for cloud-connected boxes.
         if device.supports_hdmi_source:
+            if device.sku == "H6604" and device_id in self._ble_devices and self._ble_write_eligible(device_id):
+                success = await self.async_send_dreamview(device_id, True)
+                if success:
+                    self.clear_scene(device_id)
+                    self.clear_diy_scene(device_id)
+                return success
             source = state.hdmi_source
             if source is None:
                 options = device.get_hdmi_source_options()
@@ -8094,6 +9276,13 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             self._status_poll_unsub()
             self._status_poll_unsub = None
 
+        # Stop an in-flight HDMI signal read first: it holds the device lock
+        # that stop() below waits for.
+        read_task, self._hdmi_read_task = self._hdmi_read_task, None
+        if read_task is not None and not read_task.done():
+            read_task.cancel()
+            await asyncio.wait([read_task])
+
         # Disconnect all BLE devices
         for ble_device in self._ble_devices.values():
             await ble_device.stop()
@@ -8113,6 +9302,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         if self._lan_client is not None:
             await self._lan_client.async_stop()
             self._lan_client = None
+
+        # Stop scene fetches still hung on the cloud (issue #330).
+        await self._scene_cache.async_cancel_pending()
 
         await self._api_client.close()
 

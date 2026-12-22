@@ -44,6 +44,7 @@ custom_components/govee/
 ├── repairs.py               # Repair issues and their fix flows
 ├── diagnostics.py           # Config-entry and device diagnostics with redaction
 ├── scene_cache.py           # Scene and DIY scene cache with TTL
+├── scene_library_cache.py   # App scene library per SKU (scene code -> scene), fetched daily at most
 ├── transport_health.py      # Per-device, per-transport health tracking
 ├── ble_advertisement.py     # Bluetooth advertisement correlation and enrolment
 ├── ble_passthrough.py       # BLE frames tunnelled over AWS IoT
@@ -69,6 +70,7 @@ custom_components/govee/
 ├── models/
 │   ├── device.py            # GoveeDevice, GoveeCapability, leak sensor models, synthetic probe thermometers
 │   ├── state.py             # GoveeDeviceState (mutable), RGBColor
+│   ├── scene_library.py     # App scene library parsing, matched to the Developer scene list
 │   ├── commands.py          # Command objects (Power, Brightness, Color, Scene, Segment, Toggle, ...)
 │   └── transport.py         # TransportHealth
 ├── platforms/
@@ -85,6 +87,7 @@ custom_components/govee/
     ├── lan.py, lan_client.py, lan_control.py   # LAN discovery, client, command mapping
     ├── ble.py, ble_packet.py, ble_crypto.py    # Direct BLE transport, frames, encrypted handshake
     ├── probe_thermometer.py # Probe thermometer frame decoding and encoding
+    ├── projector.py         # H1811 projector light upload and status frames
     ├── exceptions.py        # GoveeApiError hierarchy
     ├── lan_nudge.py         # FORK: LAN state nudge on MQTT change signals
     ├── segment_readback.py  # FORK: segment state readback

@@ -114,7 +114,9 @@
           "enable_lan_raw_write": "Send segment colours over the local network",
           "enable_ble_raw_write": "Send segment colours over Bluetooth",
           "enable_zone_lights": "Split a multi-zone lamp into per-zone lights",
-          "enable_h6104_ble": "Enable experimental H6104 Bluetooth control"
+          "enable_h6104_ble": "Enable experimental H6104 Bluetooth control",
+          "enable_h6604_hdmi_signal": "Report H6604 HDMI signal over Bluetooth",
+          "ble_only_devices": "Bluetooth-only devices (advanced)"
         },
         "data_description": {
           "poll_interval": "How often every device is polled over the Govee cloud API for its state. Real-time updates over MQTT and LAN arrive between polls. Range 30 to 300 seconds, default 60. Each poll spends one request per device against Govee's limit of 100 per minute and 10,000 per day.",
@@ -135,7 +137,9 @@
           "enable_lan_raw_write": "Segment colour and brightness act immediately instead of taking Govee's cloud round trip. Works on locally discovered lamps with a supported model; others keep using the cloud. Segment state can't be read back, so entities show the last command sent. Zone lights do not need this option — they always use the local network.",
           "enable_ble_raw_write": "For lamps with no local Wi-Fi control. Needs a Bluetooth adapter or an active Bluetooth proxy in range. While a command is being sent, the Govee phone app may briefly be unable to connect.",
           "enable_zone_lights": "Each zone becomes its own light and the lamp's own entity becomes a dimmable master. Automations that set an effect on the lamp entity must target a zone or the scene selector instead. Zone state shows the last command sent — the device cannot report it back.",
-          "enable_h6104_ble": "Use experimental Bluetooth control and status readback for H6104 TV lights. Requires a connectable Bluetooth adapter or proxy."
+          "enable_h6104_ble": "Use experimental Bluetooth control and status readback for H6104 TV lights. Requires a connectable Bluetooth adapter or proxy.",
+          "enable_h6604_hdmi_signal": "Adds an HDMI signal sensor to each AI Sync Box 2 (H6604), read over Bluetooth about once per poll. Shows whether the selected HDMI input has a picture; the box stays on in video mode when it doesn't. A connection opened only for a read is released straight away. Requires a connectable Bluetooth adapter or proxy within range of the box.",
+          "ble_only_devices": "Only for an H6604 AI Sync Box that the Govee cloud no longer lists, for example after pairing it to Matter. Enter its Govee device ID (AA:BB:CC:DD:EE:FF:00:11) or Bluetooth MAC (AA:BB:CC:DD:EE:FF), comma-separated. It gets a DreamView switch that returns it to video sync over Bluetooth, through a connectable adapter or ESPHome Bluetooth proxy in range. Leave blank otherwise."
         }
       },
       "kettle_slots": {
@@ -186,7 +190,8 @@
       "segment_groups_overlap": "Groups cannot share the same segment.",
       "duplicate_slot_label": "Two slots have the same label.",
       "reserved_slot_label": "This label is a built-in mode, Manual or Off.",
-      "slot_label_too_long": "Use at most 40 characters."
+      "slot_label_too_long": "Use at most 40 characters.",
+      "invalid_ble_only_devices": "One of the Bluetooth-only devices is not a Bluetooth MAC (AA:BB:CC:DD:EE:FF) or Govee device ID (AA:BB:CC:DD:EE:FF:00:11)."
     },
     "abort": {
       "kettle_unavailable": "The kettle is no longer available. Open the options again."
@@ -252,6 +257,9 @@
       "govee_segment": {
         "name": "Segment {segment_index}"
       },
+      "govee_bubble_light": {
+        "name": "Bubble light"
+      },
       "govee_grouped_segment": {
         "name": "Segments"
       },
@@ -260,6 +268,15 @@
       },
       "govee_ring_light": {
         "name": "Ring light"
+      },
+      "govee_ripple": {
+        "name": "Ripple light"
+      },
+      "govee_bottom": {
+        "name": "Bottom light"
+      },
+      "govee_side": {
+        "name": "Side light"
       }
     },
     "number": {
@@ -275,8 +292,14 @@
       "probe_ambient_min": {
         "name": "Probe {probe} ambient min"
       },
+      "govee_bubble_flow": {
+        "name": "Bubble flow"
+      },
       "govee_ripple_flow": {
         "name": "Ripple flow"
+      },
+      "govee_sound_volume": {
+        "name": "Volume"
       },
       "govee_music_sensitivity": {
         "name": "Music sensitivity"
@@ -286,6 +309,12 @@
       },
       "govee_tv_sensitivity": {
         "name": "TV sensitivity"
+      },
+      "kettle_keep_warm_duration": {
+        "name": "Keep warm duration"
+      },
+      "kettle_preset_temperature": {
+        "name": "{mode} temperature"
       }
     },
     "select": {
@@ -325,13 +354,6 @@
           "all_game": "All, game"
         }
       },
-      "govee_light_mode": {
-        "name": "Light mode",
-        "state": {
-          "bottom": "Bottom light",
-          "ripple": "Ripple light"
-        }
-      },
       "kettle_brew_mode": {
         "name": "Brew mode",
         "state": {
@@ -343,7 +365,11 @@
           "oolong_tea": "Oolong tea",
           "coffee": "Coffee",
           "black_tea_boil": "Black tea / boil",
-          "manual": "Manual"
+          "manual": "Manual",
+          "m1": "M1",
+          "m2": "M2",
+          "m3": "M3",
+          "m4": "M4"
         }
       },
       "govee_tv_area": {
@@ -375,6 +401,13 @@
         "state": {
           "ice_making": "Ice making",
           "cleaning": "Cleaning"
+        }
+      },
+      "govee_bubble_direction": {
+        "name": "Bubble direction",
+        "state": {
+          "rising": "Rising",
+          "sinking": "Sinking"
         }
       }
     },
@@ -448,6 +481,15 @@
       "govee_right_light": {
         "name": "Right light"
       },
+      "govee_sound": {
+        "name": "Sound"
+      },
+      "govee_left_side": {
+        "name": "Left side"
+      },
+      "govee_right_side": {
+        "name": "Right side"
+      },
       "govee_back_light": {
         "name": "Back light"
       },
@@ -459,6 +501,15 @@
       },
       "ice_maker_precool": {
         "name": "Pre-cool"
+      },
+      "kettle_keep_warm_switch": {
+        "name": "Keep warm"
+      },
+      "kettle_beep": {
+        "name": "Beep alert"
+      },
+      "kettle_power": {
+        "name": "Power"
       }
     },
     "sensor": {
@@ -467,6 +518,16 @@
       },
       "probe_ambient": {
         "name": "Probe {probe} ambient"
+      },
+      "ice_maker_nightlight_style": {
+        "name": "Nightlight style",
+        "state": {
+          "cadence": "Cadence",
+          "cyberpunk": "Cyberpunk",
+          "fire": "Fire",
+          "flow": "Flow",
+          "paloma": "Paloma"
+        }
       },
       "rate_limit_remaining": {
         "name": "API rate limit remaining"
@@ -597,6 +658,12 @@
       "kettle_keep_warm_remaining": {
         "name": "Keep warm remaining"
       },
+      "ice_maker_production_mass": {
+        "name": "Ice production today"
+      },
+      "ice_maker_cleaning_hours": {
+        "name": "Cleaning recommendation"
+      },
       "schedule_sleep": {
         "name": "Sleep timer",
         "state": {
@@ -632,6 +699,9 @@
             "name": "Off reasons"
           }
         }
+      },
+      "kettle_scheduled_start": {
+        "name": "Scheduled start"
       }
     },
     "binary_sensor": {
@@ -640,6 +710,9 @@
       },
       "reported_online": {
         "name": "Reported online"
+      },
+      "hdmi_signal": {
+        "name": "HDMI signal"
       },
       "cloud_api_connectivity": {
         "name": "Cloud API"
@@ -694,6 +767,17 @@
       },
       "ice_maker_bin_removed": {
         "name": "Ice bin removed"
+      },
+      "kettle_no_water": {
+        "name": "No water"
+      },
+      "kettle_fault": {
+        "name": "Fault",
+        "state_attributes": {
+          "code": {
+            "name": "Code"
+          }
+        }
       }
     },
     "fan": {
@@ -798,7 +882,11 @@
           "oolong_tea": "Oolong tea",
           "coffee": "Coffee",
           "black_tea_boil": "Black tea / boil",
-          "manual": "Manual"
+          "manual": "Manual",
+          "m1": "M1",
+          "m2": "M2",
+          "m3": "M3",
+          "m4": "M4"
         }
       }
     },
@@ -1137,6 +1225,9 @@
     "command_failed": {
       "message": "Govee did not accept the command for {device}. Check the device's connectivity and the API rate limit, then try again."
     },
+    "no_sound_to_start": {
+      "message": "No sound is known for {device}. Start a scene that has a sound first."
+    },
     "one_click_failed": {
       "message": "Govee did not accept the Tap-to-Run {name}"
     },
@@ -1194,6 +1285,12 @@
     "too_many_ptreal_frames": {
       "message": "{count} frames were given, but at most {max} can be sent in one message."
     },
+    "projector_state_unknown": {
+      "message": "The current colors of {device} are not known yet, and setting one light sends them all. It has been asked for its status; try again in a few seconds."
+    },
+    "segment_passthrough_required": {
+      "message": "The individual lights of {device} can only be set over the AWS IoT passthrough, which is not connected or did not accept the command. Check the Govee account login and MQTT connection, then try again."
+    },
     "segment_passthrough_failed": {
       "message": "Segment 4 of {device} can only be set over the AWS IoT passthrough, which is not connected or did not accept the command. Check the Govee account login and MQTT connection, then try again. Other requested segments may already have changed."
     },
@@ -1214,6 +1311,12 @@
     },
     "invalid_tv_sensitivity": {
       "message": "TV sensitivity must be a whole number from 0 to 100."
+    },
+    "kettle_keep_warm_off": {
+      "message": "{device} keeps warm for a set time only while keep warm is on. Turn keep warm on first."
+    },
+    "kettle_preset_while_on": {
+      "message": "Turn {device} off to change a preset's temperature. The kettle selects the preset it is given, so while it is on it would start heating."
     },
     "raw_action_unsupported": {
       "message": "{device} does not support {action}."
@@ -1316,6 +1419,9 @@
     },
     "saved_diy_login_failed": {
       "message": "The Govee account login for {device} no longer works. Sign in again from the integration's settings, then retry."
+    },
+    "bluetooth_only_unavailable": {
+      "message": "This Bluetooth-only device is not ready for this command. Wait until a connectable Bluetooth adapter or proxy hears it and any retry backoff has expired, then try again. Cloud fallback is not available."
     }
   },
   "issues": {

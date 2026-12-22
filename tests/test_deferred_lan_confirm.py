@@ -89,9 +89,12 @@ def _ready_coord() -> tuple[Any, list[asyncio.Task]]:
     config_entry = MagicMock()
     config_entry.entry_id = "test_entry"
     config_entry.options = {}
-    config_entry.async_create_background_task = lambda hass, coro, name=None: tasks.append(
-        asyncio.get_running_loop().create_task(coro, name=name)
-    )
+
+    def _create_background_task(hass, coro, name=None):
+        tasks.append(asyncio.get_running_loop().create_task(coro, name=name))
+        return tasks[-1]
+
+    config_entry.async_create_background_task = _create_background_task
 
     coord = coord_mod.GoveeCoordinator(
         hass=MagicMock(),

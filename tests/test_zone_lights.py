@@ -253,18 +253,6 @@ class TestWiring:
         assert named == []
 
     @pytest.mark.asyncio
-    async def test_zone_switches_survive_when_the_option_is_off(self):
-        from custom_components.govee import switch as switch_mod
-
-        coordinator = _coordinator()
-        entry = _entry(coordinator, zone_lights=False)
-        added: list = []
-        await switch_mod.async_setup_entry(MagicMock(), entry, lambda ents: added.extend(ents))
-
-        named = sorted(e._toggle_instance for e in added if isinstance(e, GoveeNamedLightSwitchEntity))
-        assert named == ["bottomLightToggle", "rippleLightToggle", "sideLightToggle"]
-
-    @pytest.mark.asyncio
     async def test_only_profiled_zone_switches_are_suppressed(self):
         """A named light toggle the table does not model keeps its switch."""
         from custom_components.govee import switch as switch_mod
@@ -1143,8 +1131,8 @@ async def _cleanup_removals(*, zone_lights: bool) -> set[str]:
         f"{DEVICE_ID}_zone_flow_rate_ripple",
         f"{DEVICE_ID}_diy_mode_ripple",
         f"{DEVICE_ID}_diy_apply",
-        # Controls: the zone *switches* keep their entries by design, and an
-        # unrelated upstream entity must not be touched either.
+        # Upstream deletes the on/off switches its section lights replaced.
+        # The scene select is a control: nothing may touch it.
         f"{DEVICE_ID}_ripple_light",
         f"{DEVICE_ID}_scene_select",
     ]
@@ -1191,13 +1179,11 @@ class TestOrphanCleanup:
         } <= removed
 
     @pytest.mark.asyncio
-    async def test_the_zone_switches_and_upstream_entities_survive_the_prune(self):
-        """The switches come back when the option does, so their history must live."""
+    async def test_upstream_entities_survive_the_prune(self):
         removed = await _cleanup_removals(zone_lights=False)
 
-        assert f"{DEVICE_ID}_ripple_light" not in removed
         assert f"{DEVICE_ID}_scene_select" not in removed
 
     @pytest.mark.asyncio
-    async def test_nothing_is_pruned_while_the_option_is_on(self):
-        assert await _cleanup_removals(zone_lights=True) == set()
+    async def test_only_the_retired_switch_is_pruned_while_the_option_is_on(self):
+        assert await _cleanup_removals(zone_lights=True) == {f"{DEVICE_ID}_ripple_light"}

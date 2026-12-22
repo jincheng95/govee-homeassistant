@@ -151,30 +151,17 @@ def raw_only_segment_blending(device: GoveeDevice) -> bool:
 
 
 def zone_switch_suppressed(entry: ConfigEntry, sku: str, toggle_instance: str) -> bool:
-    """Whether ``toggle_instance``'s switch should give way to a zone light.
+    """Whether upstream's entity for ``toggle_instance`` gives way to a zone light.
 
-    Two entities for one zone — ``switch.lamp_ripple_light`` next to
-    ``light.lamp_ripple`` — would show up twice in every entity picker, voice
-    assistant and area card, and the two optimistic states would drift apart the
-    moment one of them was used. So when the option is on, the light wins and
-    the switch is not created for the zones the light covers. Switch unique ids
-    are *not* reused by the lights, so turning the option back off restores the
-    original switch entities, history and all.
+    Two entities for one zone would show up twice in every entity picker, and
+    their optimistic states would drift apart. So when the option is on, neither
+    the zone's switch nor its section light is created. The zone lights reuse
+    neither unique id, so turning the option off brings upstream's entities back.
     """
     if not zone_lights_enabled(entry):
         return False
     zone_key = ZONE_KEY_BY_TOGGLE.get(toggle_instance)
     return zone_key is not None and zone_key in modelled_zone_keys(sku)
-
-
-def light_mode_select_suppressed(entry: ConfigEntry, device: GoveeDevice) -> bool:
-    """Whether the device's light mode select gives way to the zone lights.
-
-    The select picks which exclusive zones are lit, which the zone lights
-    already do. It goes when every toggle it drives belongs to a zone light.
-    """
-    toggles = [toggle for mode in device.light_toggle_modes.values() for toggle in mode]
-    return bool(toggles) and all(zone_switch_suppressed(entry, device.sku, toggle) for toggle in toggles)
 
 
 def ripple_flow_number_suppressed(entry: ConfigEntry, device: GoveeDevice) -> bool:
@@ -351,10 +338,22 @@ def apply_power_report(coordinator: GoveeCoordinator, device_id: str, sku: str, 
         return []
     modelled = modelled_zone_keys(sku)
     states = {key: on for key, on in report.zones.items() if key in modelled}
+    _mirror_toggles(coordinator, device_id, states)
     changed = registry(coordinator).reconcile(device_id, states)
     if changed:
         _LOGGER.debug("Govee zone state: %s zone power report changed %s", device_id, changed)
     return changed
+
+
+def _mirror_toggles(coordinator: GoveeCoordinator, device_id: str, states: Mapping[str, bool]) -> None:
+    """Put reported zone states into ``state.toggles``, which upstream's H60B0 section lights read."""
+    state = coordinator.get_state(device_id)
+    if state is None:
+        return
+    reported = {toggle: states[key] for toggle, key in ZONE_KEY_BY_TOGGLE.items() if key in states}
+    if any(state.toggles.get(toggle) != on for toggle, on in reported.items()):
+        state.toggles.update(reported)
+        coordinator.async_update_listeners()
 
 
 def note_zone_power(entity: Any, on: bool) -> list[str]:

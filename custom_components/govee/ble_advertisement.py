@@ -32,9 +32,9 @@ try:
 except ImportError:  # pragma: no cover — HA installs without Bluetooth
     HAS_BLUETOOTH = False
 
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 
-from .const import GOVEE_BLE_MANUFACTURER_IDS
+from .const import BLE_ADDRESS_PLUS_ONE_SKUS, BLE_COLOR_VIDEO_ONLY_SKUS, GOVEE_BLE_MANUFACTURER_IDS
 
 if TYPE_CHECKING:
     from .coordinator import GoveeCoordinator
@@ -43,6 +43,55 @@ _LOGGER = logging.getLogger(__name__)
 
 # BLE advertising name prefixes used by Govee devices.
 _BLE_NAME_PREFIXES = ("Govee_*", "ihoment_*", "GBK_*")
+
+
+def parse_ble_only_devices(raw: str) -> list[str]:
+    """Parse the Bluetooth-only devices option into normalised device IDs.
+
+    The options form rejects a malformed entry instead of silently ignoring it.
+
+    Args:
+        raw: Comma-separated Govee device IDs (8 octets) or BLE MACs (6 octets).
+
+    Returns:
+        Upper-case IDs in entry order, without blanks or duplicates.
+
+    Raises:
+        ValueError: If an entry is not a 6- or 8-octet colon-separated hex ID.
+    """
+    ids: list[str] = []
+    for entry in raw.split(","):
+        value = entry.strip().upper()
+        if not value:
+            continue
+        parts = value.split(":")
+        if len(parts) not in (6, 8) or any(len(p) != 2 or any(c not in "0123456789ABCDEF" for c in p) for p in parts):
+            raise ValueError(f"Not a BLE MAC or Govee device ID: {entry.strip()}")
+        if value not in ids:
+            ids.append(value)
+    return ids
+
+
+def ble_address_present(hass: HomeAssistant, address: str) -> bool:
+    """Return True if Home Assistant's Bluetooth manager still hears an address.
+
+    Home Assistant only dispatches advertisement callbacks when the data
+    changes, so a device with a constant advertisement (H6604) stops producing
+    callbacks while it is still in range.
+
+    Args:
+        hass: Home Assistant instance.
+        address: BLE MAC address.
+
+    Returns:
+        True if a connectable scanner currently sees the address.
+    """
+    if not HAS_BLUETOOTH:
+        return False
+    try:
+        return bool(bt_component.async_address_present(hass, address, connectable=True))
+    except Exception:  # pragma: no cover - defensive: Bluetooth not set up
+        return False
 
 
 def sku_from_ble_name(name: str | None) -> str | None:
@@ -61,15 +110,19 @@ def sku_from_ble_name(name: str | None) -> str | None:
     return None
 
 
-def ble_address_from_device_id(device_id: str) -> str | None:
+def ble_address_from_device_id(device_id: str, sku: str) -> str | None:
     """Derive the BLE MAC from a cloud device ID.
 
     Cloud IDs carry the BLE MAC with two extra leading octets, e.g.
-    ``11:66:C0:EB:32:C1:19:FC`` for MAC ``C0:EB:32:C1:19:FC``.
+    ``11:66:C0:EB:32:C1:19:FC`` for MAC ``C0:EB:32:C1:19:FC``. SKUs in
+    ``BLE_ADDRESS_PLUS_ONE_SKUS`` advertise from the address after that one.
     """
     parts = device_id.split(":")
     if len(parts) < 6:
         return None
+    if sku in BLE_ADDRESS_PLUS_ONE_SKUS:
+        address = int("".join(parts[-6:]), 16) + 1
+        return address.to_bytes(6, "big").hex(":").upper()
     return ":".join(parts[-6:]).upper()
 
 
@@ -93,7 +146,7 @@ class BleAdvertisementHandler:
         Advertising alone cannot prove that a light accepts our GATT frames.
         Do not add H6104 to the hardware-verified model allowlist until tested.
         """
-        if sku in BLE_COMMAND_SUPPORTED_MODELS:
+        if sku in BLE_COMMAND_SUPPORTED_MODELS or sku in BLE_COLOR_VIDEO_ONLY_SKUS:
             return True
         return sku == "H6104" and self._coord.h6104_ble_enabled
 
@@ -164,7 +217,7 @@ class BleAdvertisementHandler:
                 continue
             if not self._supports_commands(device.sku):
                 continue
-            address = ble_address_from_device_id(device_id)
+            address = ble_address_from_device_id(device_id, device.sku)
             if address is None:
                 continue
             try:
@@ -189,7 +242,7 @@ class BleAdvertisementHandler:
           1. Extract SKU from the advertising name.
           2. Find cloud devices with that SKU (ignoring group devices).
           3. If exactly one match → correlate, but only when the advert's
-             address equals the MAC carried in the cloud ID (see
+             address equals the one derived from the cloud ID (see
              ``ble_address_from_device_id``). A neighbour's light of the same
              model must never be enrolled in place of the owner's. The bare
              SKU match is kept only for IDs that carry no MAC.
@@ -211,7 +264,7 @@ class BleAdvertisementHandler:
         matched_id: str | None = None
         if len(candidates) == 1:
             only_id = candidates[0][0]
-            expected_mac = ble_address_from_device_id(only_id)
+            expected_mac = ble_address_from_device_id(only_id, ble_sku)
             if expected_mac is None or expected_mac == ble_mac:
                 matched_id = only_id
             elif only_id not in self._mac_mismatch_logged:
@@ -224,7 +277,7 @@ class BleAdvertisementHandler:
                 )
         elif len(candidates) > 1:
             for did, _dev in candidates:
-                if ble_address_from_device_id(did) == ble_mac:
+                if ble_address_from_device_id(did, ble_sku) == ble_mac:
                     matched_id = did
                     break
 
@@ -273,8 +326,13 @@ class BleAdvertisementHandler:
                 service_info.device,
                 segmented=ble_sku in SEGMENTED_MODELS,
                 legacy_uart=ble_sku == "H6104",
+                sku=ble_sku,
             )
             changed = True
+            if ble_sku == "H6604":
+                coord._ble_devices[matched_id].register_hdmi_signal_callback(
+                    partial(coord._apply_h6604_hdmi_signal, matched_id)
+                )
             if ble_sku == "H6104":
                 coord._ble_devices[matched_id].register_report_callback(
                     partial(coord._apply_h6104_ble_report, matched_id)

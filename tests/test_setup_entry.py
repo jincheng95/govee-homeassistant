@@ -33,7 +33,16 @@ from custom_components.govee.const import (
     SEGMENT_MODE_BOTH,
     SEGMENT_MODE_GROUPED,
     SUFFIX_DIY_STYLE_SELECT,
+    SUFFIX_BOTTOM,
+    SUFFIX_BOTTOM_LIGHT,
     SUFFIX_GROUPED_SEGMENT,
+    SUFFIX_KETTLE_KEEP_WARM_STATUS,
+    SUFFIX_KETTLE_KEEP_WARM_SWITCH,
+    SUFFIX_LIGHT_MODE_SELECT,
+    SUFFIX_RIPPLE,
+    SUFFIX_RIPPLE_LIGHT,
+    SUFFIX_SIDE,
+    SUFFIX_SIDE_LIGHT,
     SUFFIX_SEGMENT,
     hub_device_identifier,
 )
@@ -277,7 +286,7 @@ async def test_cleanup_applies_feature_toggles(hass: HomeAssistant, mock_light_d
     assert registry.async_get(ids[f"{device_id}{SUFFIX_GROUPED_SEGMENT}"]) is not None
 
 
-@pytest.mark.parametrize("segment_source", ["override", "size_max"])
+@pytest.mark.parametrize("segment_source", ["override", "size_max", "bff"])
 async def test_cleanup_removes_segments_beyond_the_segment_count(
     hass: HomeAssistant, mock_light_device, segment_source
 ) -> None:
@@ -319,6 +328,7 @@ async def test_cleanup_removes_segments_beyond_the_segment_count(
         (3, "api", False),  # a parser-only count may be a bad API response
         (3, None, False),  # no resolution recorded at all
         (3, "override", True),  # a startup discovery step failed
+        (1, "bff", False),  # an account count below the floor may be a placeholder (#368)
     ],
 )
 async def test_cleanup_keeps_segments_when_the_count_is_not_trusted(
@@ -525,3 +535,62 @@ async def test_setup_attaches_hub_sensors_to_a_per_entry_device(
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+async def test_cleanup_removes_the_h717a_keep_warm_binary_sensor(hass: HomeAssistant) -> None:
+    """The H717A's keep warm became a switch; its old binary sensor goes, an H7175's stays."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_API_KEY: API_KEY}, options={})
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    h717a, h7175 = "AA:BB:CC:DD:71:7A:00:01", "AA:BB:CC:DD:71:75:00:01"
+    ids = _seed(
+        registry,
+        entry,
+        ("binary_sensor", f"{h717a}{SUFFIX_KETTLE_KEEP_WARM_STATUS}"),
+        ("switch", f"{h717a}{SUFFIX_KETTLE_KEEP_WARM_SWITCH}"),
+        ("binary_sensor", f"{h7175}{SUFFIX_KETTLE_KEEP_WARM_STATUS}"),
+    )
+    coordinator = _coordinator([h717a, h7175])
+    coordinator.devices[h717a].kettle_frame_layout = "h717a"
+    coordinator.devices[h7175].kettle_frame_layout = "h7175"
+
+    await _async_cleanup_orphaned_entities(hass, entry, coordinator)
+
+    assert registry.async_get(ids[f"{h717a}{SUFFIX_KETTLE_KEEP_WARM_STATUS}"]) is None
+    assert registry.async_get(ids[f"{h717a}{SUFFIX_KETTLE_KEEP_WARM_SWITCH}"]) is not None
+    assert registry.async_get(ids[f"{h7175}{SUFFIX_KETTLE_KEEP_WARM_STATUS}"]) is not None
+
+
+@pytest.mark.parametrize("has_lights", [True, False])
+async def test_cleanup_removes_the_switches_the_ripple_and_bottom_lights_replace(
+    hass: HomeAssistant, mock_light_device, has_lights
+) -> None:
+    """The H60B0's ripple and bottom switches go once its lights replace them; other lamps keep theirs."""
+    device_id = mock_light_device.device_id
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_API_KEY: API_KEY}, options={})
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    ids = _seed(
+        registry,
+        entry,
+        ("switch", f"{device_id}{SUFFIX_RIPPLE_LIGHT}"),
+        ("switch", f"{device_id}{SUFFIX_BOTTOM_LIGHT}"),
+        ("switch", f"{device_id}{SUFFIX_SIDE_LIGHT}"),
+        ("select", f"{device_id}{SUFFIX_LIGHT_MODE_SELECT}"),
+        ("light", f"{device_id}{SUFFIX_RIPPLE}"),
+        ("light", f"{device_id}{SUFFIX_BOTTOM}"),
+        ("light", f"{device_id}{SUFFIX_SIDE}"),
+    )
+    coordinator = _coordinator([device_id])
+    coordinator.devices[device_id].supports_ripple_light = has_lights
+    coordinator.devices[device_id].supports_bottom_light = has_lights
+    coordinator.devices[device_id].supports_side_light = has_lights
+
+    await _async_cleanup_orphaned_entities(hass, entry, coordinator)
+
+    for suffix in (SUFFIX_RIPPLE_LIGHT, SUFFIX_BOTTOM_LIGHT, SUFFIX_SIDE_LIGHT):
+        assert (registry.async_get(ids[f"{device_id}{suffix}"]) is None) is has_lights
+    # The select was only ever created for the H60B0.
+    assert registry.async_get(ids[f"{device_id}{SUFFIX_LIGHT_MODE_SELECT}"]) is None
+    for suffix in (SUFFIX_RIPPLE, SUFFIX_BOTTOM, SUFFIX_SIDE):
+        assert registry.async_get(ids[f"{device_id}{suffix}"]) is not None

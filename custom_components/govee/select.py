@@ -17,6 +17,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
+    BUBBLE_DIRECTIONS,
+    PTREAL_ONLY_SEGMENT_SKUS,
+    SUFFIX_BUBBLE_DIRECTION,
     CONF_ENABLE_DIY_SCENES,
     CONF_ENABLE_H6104_BLE,
     DEFAULT_ENABLE_H6104_BLE,
@@ -28,7 +31,6 @@ from .const import (
     SUFFIX_DREAMVIEW_SYNC_MODE_SELECT,
     SUFFIX_HDMI_SOURCE_SELECT,
     SUFFIX_HEATER_FAN_SPEED,
-    SUFFIX_LIGHT_MODE_SELECT,
     SUFFIX_MUSIC_MODE_SELECT,
     SUFFIX_NIGHTLIGHT_SCENE_SELECT,
     SUFFIX_PRESET_SCENE_SELECT,
@@ -51,7 +53,6 @@ from .models import (
     MusicModeCommand,
     SceneCommand,
     SnapshotCommand,
-    ToggleCommand,
     WorkModeCommand,
 )
 from .models.device import (
@@ -61,7 +62,6 @@ from .models.device import (
     INSTANCE_PURIFIER_MODE,
 )
 from .scene_cache import scenes_refreshed_signal
-from .zone_state import light_mode_select_suppressed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,6 +104,32 @@ class _GoveeSelectBase(GoveeEntity, SelectEntity):
         self.async_write_ha_state()
 
 
+def _add_scene_selects_on_refresh(
+    hass: HomeAssistant,
+    entry: GoveeConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+    device: GoveeDevice,
+    missing: set[type[GoveeSceneSelectEntity | GoveeDIYSceneSelectEntity]],
+) -> None:
+    """Create the scene selects setup had no scenes for, once a refresh finds some.
+
+    Setup skips a select whose catalog is empty, so without this the first DIY
+    made in the Govee app would only show up after a reload.
+    """
+
+    @callback
+    def _refreshed(scenes: list[dict[str, Any]], diy_scenes: list[dict[str, Any]]) -> None:
+        new: list[SelectEntity] = []
+        for cls, catalog in ((GoveeSceneSelectEntity, scenes), (GoveeDIYSceneSelectEntity, diy_scenes)):
+            if cls in missing and catalog:
+                missing.discard(cls)
+                new.append(cls(entry.runtime_data, device, catalog))
+        if new:
+            async_add_entities(new)
+
+    entry.async_on_unload(async_dispatcher_connect(hass, scenes_refreshed_signal(device.device_id), _refreshed))
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: GoveeConfigEntry,
@@ -125,6 +151,10 @@ async def async_setup_entry(
     )
 
     for device in coordinator.devices.values():
+        # Bubble direction of the H1811 projector, set with its light uploads.
+        if device.sku.upper() in PTREAL_ONLY_SEGMENT_SKUS and device.supports_segments:
+            entities.append(GoveeBubbleDirectionSelectEntity(coordinator, device))
+
         if (
             device.sku == "H6104"
             and not device.is_group
@@ -155,16 +185,8 @@ async def async_setup_entry(
             entities.append(GoveeDreamViewSyncModeSelectEntity(coordinator, device))
             _LOGGER.debug("Created DreamView sync mode select for %s", device.name)
 
-        # Light mode for lamps whose parts are mutually exclusive (H60B0:
-        # bottom or ripple; side runs with either). Not gated on scenes.
-        # Fork: not beside zone lights that cover the same zones.
-        if device.light_toggle_modes and not light_mode_select_suppressed(entry, device):
-            entities.append(GoveeLightModeSelectEntity(coordinator, device))
-            _LOGGER.debug(
-                "Created light mode select for %s with modes %s",
-                device.name,
-                list(device.light_toggle_modes),
-            )
+        # Selects left out because there is nothing to list yet
+        missing: set[type[GoveeSceneSelectEntity | GoveeDIYSceneSelectEntity]] = set()
 
         # Dynamic scenes
         if enable_scenes and device.supports_scenes:
@@ -179,6 +201,8 @@ async def async_setup_entry(
                     )
                 )
                 _LOGGER.debug("Created scene select entity for %s", device.name)
+            else:
+                missing.add(GoveeSceneSelectEntity)
 
         # Saved snapshots (e.g. H1310 "Ambient Light w/ Fan") — carried inline
         # in the device capability, gated with regular scenes (issue #114).
@@ -204,6 +228,7 @@ async def async_setup_entry(
             _LOGGER.debug("Fetched %d DIY scenes for %s", len(diy_scenes), device.name)
             if not diy_scenes:
                 _LOGGER.debug("no DIY scenes returned for %s (sku=%s)", device.device_id, device.sku)
+                missing.add(GoveeDIYSceneSelectEntity)
             if diy_scenes:
                 entities.append(
                     GoveeDIYSceneSelectEntity(
@@ -213,6 +238,8 @@ async def async_setup_entry(
                     )
                 )
                 _LOGGER.debug("Created DIY scene select entity for %s", device.name)
+        if missing:
+            _add_scene_selects_on_refresh(hass, entry, async_add_entities, device, missing)
 
         # HDMI source selector (for devices like AI Sync Box H6604)
         if device.supports_hdmi_source:
@@ -324,6 +351,42 @@ async def async_setup_entry(
 
     async_add_entities(entities)
     _LOGGER.debug("Set up %d Govee scene select entities", len(entities))
+
+
+class GoveeBubbleDirectionSelectEntity(_GoveeSelectBase):
+    """Whether the H1811 projector's bubbles rise or sink.
+
+    Unavailable until the projector reports a direction, which only firmware
+    1.00.07 and later does.
+    """
+
+    _attr_translation_key = "govee_bubble_direction"
+    _attr_options = list(BUBBLE_DIRECTIONS)
+
+    def __init__(self, coordinator: GoveeCoordinator, device: GoveeDevice) -> None:
+        """Initialize the bubble direction select."""
+        super().__init__(coordinator, device)
+        self._attr_unique_id = f"{device.device_id}{SUFFIX_BUBBLE_DIRECTION}"
+
+    @property
+    def available(self) -> bool:
+        """Available once a direction is known."""
+        return super().available and self.current_option is not None
+
+    @property
+    def current_option(self) -> str | None:
+        """Return the reported or last chosen direction."""
+        state = self.coordinator.get_state(self._device_id)
+        value = None if state is None else state.bubble_direction
+        return next((name for name, byte in BUBBLE_DIRECTIONS.items() if byte == value), None)
+
+    async def async_select_option(self, option: str) -> None:
+        """Set the direction."""
+        if option not in BUBBLE_DIRECTIONS:
+            raise self._unknown_option(option)
+        if not await self.coordinator.async_set_bubble_direction(self._device_id, BUBBLE_DIRECTIONS[option]):
+            raise self._command_failed()
+        self.async_write_ha_state()
 
 
 class _GoveeSceneListSelectBase(_GoveeSelectBase):
@@ -1075,64 +1138,6 @@ class GoveePresetSceneSelectEntity(_GoveeSelectBase):
         await self._async_send_command(ModeCommand(mode_instance=INSTANCE_PRESET_SCENE, value=value))
         self.async_write_ha_state()
         _LOGGER.debug("Set preset scene '%s' (value=%d) on %s", option, value, self._device.name)
-
-
-class GoveeLightModeSelectEntity(_GoveeSelectBase, RestoreEntity):
-    """Pick which of a lamp's exclusive parts is lit (H60B0: bottom or ripple).
-
-    The lamp never lights these parts together, so one dropdown is easier
-    than juggling the per-part switches. Choosing a mode switches on every
-    toggle in it; the device turns the other mode off itself, and the
-    coordinator mirrors that in the shared toggle state so the part switches
-    follow. Parts in no mode (the H60B0's side light) are left alone.
-
-    Govee returns ``""`` for these toggles on poll, so the current mode comes
-    from the shared toggle state when anything has written it, and otherwise
-    from the restored last choice.
-    """
-
-    _attr_translation_key = "govee_light_mode"
-
-    def __init__(self, coordinator: GoveeCoordinator, device: GoveeDevice) -> None:
-        """Initialize the light mode select entity."""
-        super().__init__(coordinator, device)
-        self._modes = device.light_toggle_modes
-        self._attr_options = list(self._modes)
-        self._attr_unique_id = f"{device.device_id}{SUFFIX_LIGHT_MODE_SELECT}"
-        self._restored_option: str | None = None
-
-    async def async_added_to_hass(self) -> None:
-        """Restore the last chosen mode."""
-        await super().async_added_to_hass()
-        last_state = await self.async_get_last_state()
-        if last_state is not None and last_state.state in self._modes:
-            self._restored_option = last_state.state
-
-    @property
-    def current_option(self) -> str | None:
-        """Return the lit mode, or the restored choice when nothing is known."""
-        state = self.coordinator.get_state(self._device_id)
-        if state is None:
-            return self._restored_option
-        known = [(mode, state.toggles.get(t)) for mode, toggles in self._modes.items() for t in toggles]
-        for mode, value in known:
-            if value:
-                return mode
-        # Every known toggle is off (e.g. ripple switched off): no mode is lit.
-        if any(value is not None for _, value in known):
-            return None
-        return self._restored_option
-
-    async def async_select_option(self, option: str) -> None:
-        """Switch on every part of ``option``; the lamp turns the other mode off."""
-        toggles = self._modes.get(option)
-        if toggles is None:
-            raise self._unknown_option(option)
-        for toggle in toggles:
-            await self._async_send_command(ToggleCommand(toggle_instance=toggle, enabled=True))
-        self._restored_option = option
-        self.async_write_ha_state()
-        _LOGGER.debug("Set light mode '%s' on %s", option, self._device.name)
 
 
 class GoveeDreamViewSyncModeSelectEntity(_GoveeSelectBase, RestoreEntity):

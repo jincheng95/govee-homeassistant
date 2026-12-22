@@ -38,6 +38,9 @@ DREAMVIEW_SATURATION_MAX = 0x64  # Saturation, 0x00-0x64
 # on the generic frame but shows nothing (the app lists neither Part nor All);
 # this frame, posted and confirmed on two H6099s, starts the sync (#241).
 DREAMVIEW_FRAME_OVERRIDES: dict[str, tuple[int, ...]] = {
+    # AI Sync Box 2: same layout as the H6099 (byte 5 = saturation, 0x50 = 80%). The short frame left neither
+    # Part nor All selected and the backlight one solid colour; this one restores Part sync (owner-verified 2026-12-05).
+    "H6604": (0x33, 0x05, 0x00, 0x01, 0x08, 0x50, 0x00, 0x02),
     "H6099": (0x33, 0x05, 0x00, 0x01, 0x08, 0x64, 0x00, 0x02),  # Part + Game
 }
 
@@ -330,6 +333,139 @@ def build_light_zone_ptreal(zone: int, on: bool) -> list[int]:
     ]
 
 
+def build_side_light_color_ptreal(rgb: RGBColor, mask: int, kelvin: int = 0) -> list[int]:
+    """Build the H60B0 side-light segment colour frame data: ``33 05 2c 02 01 R G B <Kelvin> <mask>``.
+
+    From the H60B0 frame table posted on #211; verified on an H60B0 (2026-12).
+    For a colour the Kelvin bytes are ``00 00``; for a colour temperature the
+    app sends the temperature (big-endian) with an RGB approximation of it.
+
+    Args:
+        rgb: Target colour, or the RGB approximation of ``kelvin``.
+        mask: 2-byte little-endian segment bitmask, bit i = segment i.
+        kelvin: Colour temperature, or 0 for a plain colour.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+    """
+    return [
+        MUSIC_PACKET_PREFIX,
+        0x05,
+        0x2C,
+        0x02,
+        0x01,
+        rgb.r,
+        rgb.g,
+        rgb.b,
+        (kelvin >> 8) & 0xFF,
+        kelvin & 0xFF,
+        mask & 0xFF,
+        (mask >> 8) & 0xFF,
+    ]
+
+
+def build_side_light_brightness_ptreal(pct: int, mask: int) -> list[int]:
+    """Build the H60B0 side-light segment brightness frame data: ``33 05 2c 02 02 <1-100> <mask>``.
+
+    From the H60B0 frame table posted on #211, which gives the range as 1-100;
+    verified on an H60B0 (2026-12).
+
+    Args:
+        pct: Brightness percentage, clamped to 1-100.
+        mask: 2-byte little-endian segment bitmask, bit i = segment i.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+    """
+    return [MUSIC_PACKET_PREFIX, 0x05, 0x2C, 0x02, 0x02, max(1, min(100, pct)), mask & 0xFF, (mask >> 8) & 0xFF]
+
+
+def build_ripple_color_ptreal(rgb: RGBColor, kelvin: int = 0) -> list[int]:
+    """Build the H60B0 ripple light colour frame data: ``33 05 2c 01 01 R G B <Kelvin>``.
+
+    From the H60B0 frame table posted on #211. For a colour the Kelvin bytes
+    are ``00 00``; for a colour temperature the app sends the temperature
+    (big-endian) with an RGB approximation of it.
+
+    Args:
+        rgb: Colour, or the RGB approximation of ``kelvin``.
+        kelvin: Colour temperature, or 0 for a plain colour.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+    """
+    return [MUSIC_PACKET_PREFIX, 0x05, 0x2C, 0x01, 0x01, rgb.r, rgb.g, rgb.b, (kelvin >> 8) & 0xFF, kelvin & 0xFF]
+
+
+def build_ripple_brightness_ptreal(pct: int) -> list[int]:
+    """Build the H60B0 ripple light brightness frame data: ``33 05 2c 01 02 <1-100>``.
+
+    From the H60B0 frame table posted on #211.
+
+    Args:
+        pct: Brightness percentage, clamped to 1-100.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+    """
+    return [MUSIC_PACKET_PREFIX, 0x05, 0x2C, 0x01, 0x02, max(1, min(100, pct))]
+
+
+def build_bottom_color_temp_ptreal(kelvin: int) -> list[int]:
+    """Build the H60B0 bottom light colour-temperature frame data: ``33 05 2c 03 01 <Kelvin>``.
+
+    From the H60B0 frame table posted on #211. Unlike the ripple and side
+    frames there are no RGB bytes: per the table's author, sending them, or a
+    temperature outside 2700-6500 K, blacks the lamp out.
+
+    Args:
+        kelvin: Colour temperature, clamped to PTREAL_ZONE_MIN_KELVIN - PTREAL_ZONE_MAX_KELVIN.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+    """
+    kelvin = max(PTREAL_ZONE_MIN_KELVIN, min(PTREAL_ZONE_MAX_KELVIN, int(kelvin)))
+    return [MUSIC_PACKET_PREFIX, 0x05, 0x2C, 0x03, 0x01, (kelvin >> 8) & 0xFF, kelvin & 0xFF]
+
+
+def build_bottom_brightness_ptreal(pct: int) -> list[int]:
+    """Build the H60B0 bottom light brightness frame data: ``33 05 2c 03 02 <1-100>``.
+
+    From the H60B0 frame table posted on #211.
+
+    Args:
+        pct: Brightness percentage, clamped to 1-100.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+    """
+    return [MUSIC_PACKET_PREFIX, 0x05, 0x2C, 0x03, 0x02, max(1, min(100, pct))]
+
+
+# Glide Lively side switch (H610A, #355): ``33 33 <val>``, low nibble = left,
+# high nibble = right.
+SIDE_SWITCH_PTREAL_COMMAND = 0x33
+SIDE_SWITCH_LEFT_ON = 0x01
+SIDE_SWITCH_RIGHT_ON = 0x10
+
+
+def build_side_switch_ptreal(left: bool, right: bool) -> list[int]:
+    """Build the H610A side-switch frame data: ``33 33 <val>`` (#355).
+
+    Verified on an H610A over LAN ptReal: ``33 33 10`` switched the left side
+    off, ``33 33 01`` the right side, and ``33 33 11`` brought both back.
+
+    Args:
+        left: True to light the left side.
+        right: True to light the right side.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+    """
+    value = (SIDE_SWITCH_LEFT_ON if left else 0) | (SIDE_SWITCH_RIGHT_ON if right else 0)
+    return [MUSIC_PACKET_PREFIX, SIDE_SWITCH_PTREAL_COMMAND, value]
+
+
 def build_ripple_flow_ptreal(speed: int) -> list[int]:
     """Build the H60B0 ripple flow-speed frame data: ``33 05 2c 01 03 <speed>``.
 
@@ -343,6 +479,49 @@ def build_ripple_flow_ptreal(speed: int) -> list[int]:
         Packet data bytes (before ``build_packet`` padding/checksum).
     """
     return [MUSIC_PACKET_PREFIX, 0x05, 0x2C, 0x01, 0x03, max(0, min(100, int(speed)))]
+
+
+SOUND_VOLUME_MIN = 1
+SOUND_VOLUME_MAX = 100
+
+
+def build_sound_volume_ptreal(volume: int) -> list[int]:
+    """Build the H6093 speaker volume frame data: ``33 32 <volume>``.
+
+    Verified on an H6093 over AWS IoT ptReal (#366): 10 made the app show
+    10 % and the device then reported ``0a`` in its ``aa 34`` frame. The
+    app's lowest setting is 1 %.
+
+    Args:
+        volume: Volume 1-100; clamped to that range.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+    """
+    return [MUSIC_PACKET_PREFIX, 0x32, max(SOUND_VOLUME_MIN, min(SOUND_VOLUME_MAX, int(volume)))]
+
+
+def build_sound_play_ptreal(sound_id: int | None) -> list[int]:
+    """Build the H6093 sound start / stop frame data.
+
+    ``33 31 01 <sound id>`` starts that built-in sound and ``33 31 00`` stops
+    it; the light keeps running either way. Verified on an H6093 over AWS IoT
+    ptReal (#378). A start without a sound id does nothing on the device.
+
+    Args:
+        sound_id: Sound to start (1-255), or None to stop.
+
+    Returns:
+        Packet data bytes (before ``build_packet`` padding/checksum).
+
+    Raises:
+        ValueError: The sound id is out of range.
+    """
+    if sound_id is None:
+        return [MUSIC_PACKET_PREFIX, 0x31, 0x00]
+    if not 1 <= sound_id <= 0xFF:
+        raise ValueError(f"invalid sound id {sound_id}")
+    return [MUSIC_PACKET_PREFIX, 0x31, 0x01, sound_id]
 
 
 def build_dreamview_packet(sku: str | None = None, sync_mode: str | None = None) -> bytes:

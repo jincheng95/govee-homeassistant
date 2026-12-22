@@ -941,7 +941,7 @@ All MQTT commands follow this envelope:
 
 Some devices only respond to `color`, not `colorwc`. The govee-cloud implementation tries `colorwc` first, watches for a state update confirmation on the GA/ topic within 5 seconds, then falls back to legacy `color` if no confirmation.
 
-**Color temperature**: Similarly `colorwc` with `colorTemInKelvin > 0` vs legacy `colorTem` (percentage-based 0-100) (community-reported; not confirmed in submitted diagnostics). The integration has no native MQTT form for colour temperature: `command_to_mqtt` (`api/mqtt_control.py`) returns nothing for it and the command goes over REST. Only the LAN path sends colour temperature as `colorwc` (`api/lan_control.py`).
+**Color temperature**: Similarly `colorwc` with `colorTemInKelvin > 0` vs legacy `colorTem` (percentage-based 0-100) (community-reported; not confirmed in submitted diagnostics). The integration sends colour temperature as `colorwc` over LAN (`api/lan_control.py`). Over AWS IoT, `command_to_mqtt` (`api/mqtt_control.py`) maps it only for `LOCAL_COLOR_TEMP_SKUS` (H80A1, whose Platform API listing omits `colorTemperatureK`; 2700-6500 K); other SKUs send it over REST.
 
 ### 3.8 Device-Specific Quirks
 
@@ -1147,13 +1147,17 @@ data.devices[].deviceExt
 |-------|------|---------------|
 | `battery` | int % | Battery level for battery-powered sensors (thermo-hygrometers, leak sensors, buttons, motion). **Only present here, never in the Developer API.** |
 | `wifiLevel` | int | WiFi signal bars (0–4). Not read by the integration |
-| `waterFull` | int | The app's "Full Bucket Alert" notification **setting**, not tank state (#118). Collected into the BFF readings but unused. Tank-full comes from the OpenAPI `waterFullEvent` push (§13.7) |
+| `waterFull` | int | The app's "Full Bucket Alert" notification **setting**, not tank state (#118). Collected into the BFF readings but unused. Tank-full comes from the OpenAPI `waterFullEvent` push (§13.7), and on the H7150 also from the AWS IoT `aa 17` frame (§8.5, H7150 bucket switch) |
 | `fahOpen` | bool | The account's °F display preference. BFF `tem` is always °C (#134), but the Developer API mirrors this preference (#157), so in `auto` unit mode it decides whether a Developer-API reading is converted (see §8.5 H5103/H5107/H5109) |
 | `temCali` / `humCali` | int | Calibration offsets |
 | `temMin`/`temMax`, `humMin`/`humMax`, `pm25Min`/`pm25Max`, `co2Min`/`co2Max` | int | Warning thresholds (centi-scaled where applicable) |
 | `comfortTemMin`/`Max`, `comfortHumMin`/`Max` | int | Comfort range |
 | `gatewayId`, `gatewayInfo{sku,versions,...}` | — | Present on gateway-bridged sub-sensors (hub = H5044 etc.) |
 | `sno` | int | Sensor slot on the hub — keys the `(hub, slot) → sensor` map |
+| `matterId` | string | 16 characters. On many Wi-Fi devices (175 of 413 records), usually without the two fields below, so it does not show that a device supports Matter. Not read by the integration |
+| `manualCode` | string | **Credential.** The Matter manual pairing code (11 digits), which commissions the device. Seen on H6022, H612F, H7086, H70C5, H7105, H7124, H7126, H7129 and H8022 |
+| `discriminator` | int | The device's 12-bit Matter discriminator, always sent together with `manualCode`. Its top 4 bits matched the ones encoded in the code on all 39 records checked, which confirms the code is the standard Matter format |
+| `secretCode` | string | **Credential-like.** Sent for most Wi-Fi devices; purpose not established. Not read by the integration |
 
 **`lastDeviceData` shapes (varies by device class):**
 
@@ -1165,7 +1169,8 @@ data.devices[].deviceExt
 
 - **Phantom battery on mains-powered devices.** Mains devices (e.g. **H5106** air-quality monitor, H7152) report a constant `battery: 100` in `deviceSettings`. The integration suppresses battery for these (by device_type **and** by SKU allow-list, since some mains SKUs aren't a mains device_type) — see #114/#125.
 - **Battery flicker.** The account list refreshes on Govee's own cadence and can momentarily omit `battery`, so the value is preserved (last-known) across cloud polls rather than flipping to `unknown` (#125).
-- **No live sensor readings.** The BFF does **not** carry current temp/humidity for dehumidifiers (H7150/H7152) or a real PM2.5 for the H5106 (#114, #118). Those arrive in AWS IoT push frames instead (H7152/H7151 `aa 10 81`, #283; H5106, #200).
+- **The account list carries pairing credentials.** Never log or attach a raw `deviceSettings`. The diagnostics download masks the Matter fields, `secretCode`, names, addresses and topics by key name (`_BFF_PII_KEY_SUBSTRINGS` in `api/auth.py`); a new identifying key has to be added there.
+- **No live sensor readings.** The BFF does **not** carry current temp/humidity for dehumidifiers (H7150/H7152) or a real PM2.5 for the H5106 (#114, #118). Those arrive in AWS IoT push frames instead (H7152/H7151 `aa 10 81`, #283; H7150 `aa 10 01`; H5106, #200).
 
 ### 4.4 Scene Library Request
 
@@ -1478,6 +1483,8 @@ Community notes describe `AA 01 00 … 00 AB` sent every 2 seconds as a keep-ali
 | Gradient | `0x14` | Gradient toggle |
 | Scene | `0x21` | Scene activation |
 | Light zone | `0x30` | `33 30 <zone> <on>`: zone 0 = main panel, 1 = ring; reported as `aa 30 <main> <ring>` (H1252, #223; H60A6; `build_light_zone_ptreal` in `api/ble_packet.py`) |
+| Sound on/off | `0x31` | `33 31 01 <sound id>` starts a built-in sound, `33 31 00` stops it; a start without an id does nothing. Reported in `aa 34`: byte 4 bit 7 = playing, byte 5 = sound id while playing. A scene's own sound id is byte 5 of `aa 05 04 <code LE> <sound id>`, 0 for none (H6093, #378; `build_sound_play_ptreal`) |
+| Sound volume | `0x32` | `33 32 <1-100>`; reported in byte 6 of `aa 34`, valid only while playing (H6093, #366; `build_sound_volume_ptreal`) |
 | Nightlight | `0x36` | Nightlight mode toggle (confirmed) |
 
 **Color/Mode sub-commands (byte 3 of 0x33 0x05 packets):**
@@ -1495,9 +1502,9 @@ Community notes describe `AA 01 00 … 00 AB` sent every 2 seconds as a keep-ali
 | `0x15` | Segment colour / masked colour / colour temp / brightness | Segmented BLE colour `33 05 15 01 RR GG BB 00 00 00 00 00 FF 7F` (`SEGMENTED_MODELS`, incl. H1270); masked ptReal colour `33 05 15 01 RR GG BB 00×5 <mask 4B LE>` (mask at data bytes 12-15; a 3-byte mask cannot address bulbs 25-30 of the H7038, #310); colour temp `33 05 15 01 FF FF FF <K hi> <K lo> <white RGB> <mask>`; brightness `33 05 15 02 <pct> <mask 3B LE>` (brightness keeps its 3-byte mask at data bytes 5-7) (#223, #261) |
 | `0x0B` | Segment color + color temp | Community-reported for H6199; not used by the integration |
 | `0x0C` | Music mode | Community-reported H6199 variant; not used by the integration |
-| `0x0D` | Manual color | Community-reported for H615B; deliberately not used (no primary source, see `LedColorMode` in `api/ble.py`) |
+| `0x0D` | Manual color | `33 05 0d RR GG BB` for `BLE_LEGACY_COLOR_SKUS` (H6008, which rejects `0x02`; confirmed by read-back). Community-reported for H615B |
 
-> **Important:** The colour sub-command differs between models. The integration uses `0x02` for single-zone lights and `0x15` for `SEGMENTED_MODELS`; `0x0B`/`0x0C`/`0x0D` are community-reported only (not confirmed in submitted diagnostics).
+> **Important:** The colour sub-command differs between models. The integration uses `0x02` for single-zone lights, `0x0D` for `BLE_LEGACY_COLOR_SKUS` and `0x15` for `SEGMENTED_MODELS`; `0x0B`/`0x0C` are community-reported only (not confirmed in submitted diagnostics).
 
 **Nightlight Command (0x33 0x36):**
 
@@ -1530,7 +1537,7 @@ firmware appears to only accept this mode change from local state transitions.
 |----------|---------|-------------|
 | `0x01` | Power | `[on]` |
 | `0x04` | Brightness | `[level]` |
-| `0x05` | Mode info | `[mode_byte, …]` |
+| `0x05` | Mode info | `[mode_byte, …]`; mode bytes as in §6.4. Lights with scenes: `04 <code 2B LE>` is the running scene by its BLE scene code (resolved through the §4.4 scene library), `0a <code 4B LE>` a DIY, `02` / `15` a plain colour or colour temperature (`update_scene_from_frames` in `models/state.py`) |
 | `0x07` | Sleep timer | `[hours, minutes]` |
 | `0x11` | Settings | Device settings packet |
 | `0x12` | Extended settings | Additional config |
@@ -2169,6 +2176,22 @@ Key observations:
 - Has `devices.capabilities.mode` / `hdmiSource` — a unique capability for HDMI input selection
 - Exposed as `select` entity in HA (implemented in v2026.1.52)
 - 4 HDMI inputs
+- Neither a cloud `dreamViewToggle` write nor re-selecting `hdmiSource` returns the box to video sync after a scene or colour (#48). The BLE video frame does.
+
+Direct BLE (`api/ble_crypto_v1.py`, ported from the MIT-licensed govee-ble-local 1.10.0):
+- No `2b12` version characteristic, and an encrypted advertisement does not tell v1 from v2, so the v1 transport is selected by SKU.
+- Each 20-byte frame: AES-ECB on bytes 0–15, RC4 on bytes 16–19 restarted per frame.
+- Session setup: `e7 01` encrypted with the fixed PSK returns the device-chosen key in reply bytes 2–17; `e7 02` (also PSK) confirms it. Later frames and notifications use that key. Nothing comes from the cloud.
+- Every command waits up to 6 s for a matching, checksum-valid `33 <cmd> 00` ack; a refusal, timeout or cancellation drops the link rather than resending.
+- Video mode: the H6099 layout `33 05 00 01 08 50 00 02` (`330500010850000200000000000000000000006d`): Part sync, saturation 80% (`0x50`), as `api/ble_packet.py` sends it. The earlier short frame `33 05 00 01 64` entered video mode with neither Part nor All selected and saturation near zero.
+- Whole-device RGB: segmented `33 05 15 01 RR GG BB …` with a 14-piece `FF 3F` mask.
+- Only colour and video have been hardware-verified on H6604. Power and brightness remain on non-BLE paths; their direct-BLE frames and brightness scale are unverified and disabled.
+- `DREAMVIEW_FRAME_OVERRIDES` is shared with AWS IoT passthrough, so the H6604 override changes that frame even without direct Bluetooth. Hardware validation covers direct BLE only, not cloud passthrough.
+- An ineligible BLE link retains legacy cloud fallbacks for cloud-listed boxes. A failed attempted BLE video write is returned as failure and does not clear scene state. Bluetooth-only IDs never go to REST/AWS IoT.
+- A disconnect fails the pending command ack immediately, rather than waiting for its 6-second deadline.
+- HDMI signal (opt-in, `api/ble_status.py`): read `aa a9 03` (zero-padded, checksummed). Reply `aa a9 03 02 <input> <flag>` + zero padding, where `<input>` is 1–4 (1 observed) and `<flag>` (zero-based byte 5) is `80` with a picture and `00` without. Captured: `aaa9030201800000000000000000000000000083` / `aaa9030201000000000000000000000000000003`. While a link is open the box notifies the same body as `ee 30 03 02 01 80/00` (`ee3003020180000000000000000000000000005e` / `ee300302010000000000000000000000000000de`), sent twice on each change. Any other body, including an echo of the query, is treated as unknown. Neighbouring `aa a9` sub-reads (`01`, `04`, `05`, `09`, `0b`–`0e`) answer but did not change with the signal and are not decoded.
+- Reads open a link only when none is open and release it immediately; an open command link keeps its idle timer. Replies and notifications are applied in receive order.
+- The advertisement never changes, and Home Assistant only calls back on a change, so reachability uses `bluetooth.async_address_present` instead of the callback age (`BLE_STATIC_ADVERT_SKUS`).
 
 #### H66A0 — TV Backlight 3 Pro (`devices.types.light`)
 
@@ -2715,7 +2738,7 @@ Reports `devices.types.thermometer` (not `air_quality_monitor` like the H5140). 
 ```
 
 - **Target humidity lives in the Auto-mode `modeValue`.** `workMode` is a STRUCT `{workMode ENUM, modeValue}`. gearMode `modeValue` is the fan gear (Low 1 / Medium 2 / High 3 — the **H7150 omits Medium**). The humidity setpoint is the Auto `modeValue`, but its advertised range is **model-dependent**: the **H7150** allows a settable `30–80`, while the **H7151/H7152 pin Auto to a fixed `80` (range `min:80, max:80`)**. Either way the `/device/state` poll returns `modeValue: 0` for Auto — Govee doesn't populate the current Auto setpoint — so `configured_humidity` reads null/0 (reporter #118 on an H7150 saw `workMode 3 / modeValue 0`). This exact "Auto → modeValue 0, HA number expects 80" mismatch is independently reproduced in govee2mqtt #413.
-- **`waterFullEvent` is a push-only event** (`alarmType 58`, `eventState.options[].value 1` = "Water bucket is full or has been pulled out"). It is absent from the `/device/state` poll. Tank-full state comes from the **OpenAPI event push** of `waterFullEvent` (§13.7): a value-1 event latches a `binary_sensor` (device_class `problem`) until the Clear Water Alert button, because Govee never sends a cleared event (#118). BFF `deviceSettings.waterFull` was used at first but turned out to be the app's "Full Bucket Alert" setting, not tank state.
+- **`waterFullEvent` is a push-only event** (`alarmType 58`, `eventState.options[].value 1` = "Water bucket is full or has been pulled out"). It is absent from the `/device/state` poll. Tank-full state comes from the **OpenAPI event push** of `waterFullEvent` (§13.7): a value-1 event latches a `binary_sensor` (device_class `problem`) until the Clear Water Alert button, because Govee never sends a cleared event (#118). The H7150 is the exception: its AWS IoT `aa 17` frame carries the bucket switch as a live level (below), which ends the latch by itself. Once a frame has been seen, an event that repeats its value does not restamp `changed_at`; a late event that contradicts it still applies and shows until the unit's next status push (the re-query interval, 5 min by default). BFF `deviceSettings.waterFull` was used at first but turned out to be the app's "Full Bucket Alert" setting, not tank state.
 - The `range`/`humidity` `state.value` comes back as an **empty string `""`** in the poll, and there is **no `sensorTemperature` / `sensorHumidity` capability at all** on these dehumidifiers — confirmed in govee2mqtt #413 too (`"instance":"humidity","state":{"value":""}`, "reports humidity only via Bluetooth").
 - Cross-validated 2026-06-30 against the **goveelife** real-device fixtures (`h7150_2024-08-12.json`, `h7151_2025-06-01.json`) and **govee2mqtt** issues #413 / #145.
 - **H7152 live temperature + humidity, reverse-engineered 2026-09-10/11, issue #114 follow-up.** Despite the above, the Govee app *does* show a live temperature/humidity reading for the H7152 — remotely, off the local network, ruling out a direct BLE-only read. It arrives over the AWS IoT status push's BLE-format `op.command` frames instead, the same channel `waterFullEvent`-adjacent state rides:
@@ -2725,7 +2748,8 @@ Reports `devices.types.thermometer` (not `air_quality_monitor` like the H5140). 
     temperature_c = (raw // 1000) / 10.0
     humidity_pct  = (raw %  1000) / 10.0
     ```
-    Confirmed against real capture pairs spanning 20.9–22.4°C with **zero residual error** against the app's own displayed temperature and humidity alike — an exact decode, not a fit. Byte 3 is part of the packed value, not a fixed header byte — every captured sample happens to fall in the ~19.7–26.2°C band where that byte reads `0x03`, so the frame is matched on the 3-byte `aa 10 81` prefix alone (matching frame[3] too would silently stop decoding outside that band). Originally SKU-locked to the H7152; the tank-only **H7151** shares the layout (#283), so decoding is gated by `FRAME_CLIMATE_DEHUMIDIFIER_SKUS = {H7152, H7151}` (`models/device.py`), separate from `PUMP_DEHUMIDIFIER_SKUS` (H7152 only: pump fault and hose mode). The H7150 has no captured frames.
+    Confirmed against real capture pairs spanning 20.9–22.4°C with **zero residual error** against the app's own displayed temperature and humidity alike — an exact decode, not a fit. Byte 3 is part of the packed value, not a fixed header byte — every captured sample happens to fall in the ~19.7–26.2°C band where that byte reads `0x03`, so the frame is matched on the 3-byte `aa 10 <sub-type>` prefix alone (matching frame[3] too would silently stop decoding outside that band). Originally SKU-locked to the H7152; the tank-only **H7151** shares the layout (#283), both as `aa 10 81`. The **H7150** sends the same packed value as `aa 10 01` (sub-type `0x01`), e.g. `aa1001034a0e…` = 21.5 °C / 56.6 % beside a room sensor at 22.7 °C / 55–57 %. Decoding is gated by `FRAME_CLIMATE_DEHUMIDIFIER_SUBTYPES = {H7152: 0x81, H7151: 0x81, H7150: 0x01}` (`models/device.py`), which also gives the decoder each SKU's sub-type, separate from `PUMP_DEHUMIDIFIER_SKUS` (H7152 only: pump fault and hose mode).
+- **H7150 bucket switch (`aa 17` byte 5), captured live.** With `govee.request_status` bursts every 10 s while the bucket was pulled for ~76 s, byte 5 of the `aa 17` frame went `00` → `01` → `00` (checksum `bc` → `bd` → `bc`) and nothing else changed in any frame. `0x01` = bucket full or pulled out, `0x00` = in place. Every H7150 capture reads `aa 17 01`; the H7152's pump-fault frame is `aa 17 00` with another layout, so the decoder requires byte 2 = `01`. It is a live level flag, so on the H7150 (`TANK_FRAME_DEHUMIDIFIER_SKUS`) it sets and clears the Water tank sensor on every status push, independent of the OpenAPI `waterFullEvent`, which on that account had not arrived for 12 days and did not arrive during the test. Confirmed on a real fill with the bucket in place: byte 5 stayed `01` across 16 status pushes (81 min) until the bucket was emptied, while the unit's own humidity climbed 57.4 → 69.6 %. The unit also sends a status push on its own as soon as the switch changes, so the flag lands within seconds; the `waterFullEvent` for that fill arrived 2 s after it.
 
 #### H5310 — Smart Thermometer P2 / Pool Thermometer (`devices.types.thermometer`, gateway-bridged)
 
@@ -3303,7 +3327,7 @@ Eight-colour palette: 24 bytes of RGB split over two frames, `A3 00 01 02 51 08 
 ```
 
 - Readback: real values for `brightness`, `colorRgb`, `colorTemperatureK`, `online`, `powerSwitch`; `""` for `diyScene`, `gradientToggle`, `lightScene`, `musicMode`, `segmentedBrightness`, `segmentedColorRgb`.
-- Segments: `elementRange` 0–14 but `size.max` 6; the integration clamps to 6.
+- Segments: `elementRange` 0–14 but `size.max` 6; the integration clamps to 6. Masked ptReal frames (color `33 05 15 01 …`, brightness `33 05 15 02 …`, bit i = segment i) work on hardware, several per message, over LAN and AWS IoT (`PTREAL_BATCH_SEGMENT_SKUS`).
 - Account (BFF) list: present — model-specific `deviceSettings` keys `spec`; `lastDeviceData` keys `online`.
 - Seen in #203.
 
@@ -3418,7 +3442,7 @@ Eight-colour palette: 24 bytes of RGB split over two frames, `A3 00 01 02 51 08 
 ```
 
 - Readback: real values for `online`; `""` for `bottomLightToggle`, `brightness`, `colorRgb`, `colorTemperatureK`, `diyScene`, `dreamViewToggle`, `lightScene`, `musicMode`, `powerSwitch`, `rippleLightToggle`, `segmentedBrightness`, `segmentedColorRgb`, `sideLightToggle`, `snapshot`.
-- Segments: 15 (`size.max` and `elementRange` agree).
+- Segments: 15 (`size.max` and `elementRange` agree); other units report 8. The segments are the side light: color `33 05 2c 02 01 R G B 00 00 <mask>` and brightness `33 05 2c 02 02 <1-100> <mask>` (2-byte mask, bit i = segment i) work on hardware, several per message (`PTREAL_BATCH_SEGMENT_SKUS`); the `33 05 15` frames do nothing.
 - Seen in #83.
 
 
@@ -4314,6 +4338,31 @@ Eight-colour palette: 24 bytes of RGB split over two frames, `A3 00 01 02 51 08 
 - Seen in #239.
 
 
+#### H7087 (`devices.types.light`)
+
+```json
+[
+  {"type": "devices.capabilities.color_setting", "instance": "colorRgb", "parameters": {"range": {"min": 0, "max": 16777215, "precision": 1}}},
+  {"type": "devices.capabilities.color_setting", "instance": "colorTemperatureK", "parameters": {"range": {"min": 2700, "max": 6500, "precision": 1}}},
+  {"type": "devices.capabilities.dynamic_scene", "instance": "diyScene"},
+  {"type": "devices.capabilities.dynamic_scene", "instance": "lightScene"},
+  {"type": "devices.capabilities.dynamic_scene", "instance": "snapshot"},
+  {"type": "devices.capabilities.music_setting", "instance": "musicMode", "parameters": {"fields": [{"fieldName": "musicMode", "options": [{"name": "Hopping", "value": 0}, {"name": "Colorful", "value": 1}, {"name": "Waves", "value": 2}, {"name": "Piano Keys", "value": 3}, {"name": "Rolling", "value": 4}, {"name": "Luminous", "value": 5}, {"name": "Shiny", "value": 6}]}, {"unit": "unit.percent", "fieldName": "sensitivity", "range": {"min": 0, "max": 100, "precision": 1}}, {"fieldName": "autoColor", "options": [{"name": "on", "value": 1}, {"name": "off", "value": 0}]}, {"fieldName": "rgb", "range": {"min": 0, "max": 16777215, "precision": 1}}]}},
+  {"type": "devices.capabilities.on_off", "instance": "powerSwitch", "parameters": {"options": [{"name": "on", "value": 1}, {"name": "off", "value": 0}]}},
+  {"type": "devices.capabilities.range", "instance": "brightness", "parameters": {"unit": "unit.percent", "range": {"min": 1, "max": 100, "precision": 1}}},
+  {"type": "devices.capabilities.segment_color_setting", "instance": "segmentedBrightness", "parameters": {"fields": [{"fieldName": "segment", "size": {"min": 1, "max": 3}, "elementRange": {"min": 0, "max": 2}}, {"fieldName": "brightness", "range": {"min": 0, "max": 100, "precision": 1}}]}},
+  {"type": "devices.capabilities.segment_color_setting", "instance": "segmentedColorRgb", "parameters": {"fields": [{"fieldName": "segment", "size": {"min": 1, "max": 3}, "elementRange": {"min": 0, "max": 2}}, {"fieldName": "rgb", "range": {"min": 0, "max": 16777215, "precision": 1}}]}},
+  {"type": "devices.capabilities.toggle", "instance": "dreamViewToggle", "parameters": {"options": [{"name": "on", "value": 1}, {"name": "off", "value": 0}]}},
+  {"type": "devices.capabilities.toggle", "instance": "gradientToggle", "parameters": {"options": [{"name": "on", "value": 1}, {"name": "off", "value": 0}]}}
+]
+```
+
+- Readback: real values for `brightness`, `colorRgb`, `colorTemperatureK`, `online`, `powerSwitch`; `""` for `diyScene`, `dreamViewToggle`, `gradientToggle`, `lightScene`, `musicMode`, `segmentedBrightness`, `segmentedColorRgb`, `snapshot`.
+- Segments: 3 (`size.max` and `elementRange` agree).
+- Account (BFF) list: present — model-specific `deviceSettings` keys `spec`; `lastDeviceData` keys `online`.
+- Seen in #298.
+
+
 #### H70B6 (`devices.types.light`)
 
 ```json
@@ -4762,6 +4811,8 @@ Model-specific behaviour is kept in named allow-lists, all in `custom_components
 | `SKU_SEGMENT_OVERRIDES` | H1232, H1A42, H7026, H7075, H7076 | Pins the segment count; see §9.6 | #160, #161, #208, #223, #261 |
 | `BFF_SEGMENT_COUNT_SKUS` | H3A53 | Segment count read from BFF `deviceSettings.segmentCount`, ranked above the overrides; see §9.6 | #301 |
 | `PTREAL_SEGMENT_SKUS` | H1232, H1252, H1A42, H7038 | Segment colour and brightness go as masked `33 05 15` ptReal frames, reaching segments the API cannot (H1232) or that the API accepts and ignores (H1A42). The colour and colour-temp frames carry a 4-byte LE mask (data bytes 12-15); the brightness frame keeps a 3-byte LE mask (data bytes 5-7). H7038 has 30 bulbs, verified by the reporter on hardware: masks `FF 7F 00 00` / `00 80 FF 00` / `00 00 00 3F` cover bulbs 1-15 / 16-24 / 25-30 | #223, #261, #310 |
+| `PTREAL_ONLY_SEGMENT_SKUS` | H1811 (6) | The Platform API lists no segment capability and rejects `segmentedColorRgb`, and the masked `33 05 15` and `33 05 0b` frames do nothing. With IoT credentials the segment capabilities are synthesised; every write uploads all six lights and the bubble flow rate over AWS IoT ptReal (layout below), with no REST fallback. Lights and flow are read back from `aa a5` and `aa 05 0c` | #326 |
+| `BUBBLE_LIGHT_SEGMENT_INDEX` | H1811 (index 5) | That segment entity is named "Bubble light"; indices 0-4 are the ambient lights | #326 |
 | `PTREAL_MAIN_PANEL_BIT` | H1232, H1252 (bit 16) | The 17th internal segment is the main panel, addressed by bit 16 of the same mask | #223 |
 | `PTREAL_LIGHT_ZONE_SKUS` | H1252 | `mainLightToggle` / `backgroundLightToggle` are accepted and ignored; zones switch with `33 30 <zone> <on>` and report as `aa 30 <main> <ring>` | #223 |
 | `LIGHT_ZONE_FRAME_SKUS` | H1252, H60A6 | The main/background light switches follow the `aa 30 <main> <ring>` frame of the AWS IoT push. The H60A6 keeps its REST toggles (they work) and reports `00 00` while powered off | #223 |
@@ -4774,11 +4825,15 @@ Model-specific behaviour is kept in named allow-lists, all in `custom_components
 | `MOVIE_MODE_DREAMVIEW_SKUS` | H2A41 | Screen sync is advertised as `movie_setting` / `movieMode`; it is detected as DreamView and driven by the normal DreamView path | #199 |
 | `POWER_QUIRK_SKUS` (`api/mqtt_control.py`) | H5080, H5083 | Native MQTT `turn` uses `17` / `16` instead of `1` / `0`, and power is never sent over LAN (`api/lan_control.py`), so on/off goes via the cloud; see §3.8 | — |
 
+**Projector light upload (H1811).** One ptReal message holds `33 05 0c 01 01 <flow 0-100> <direction> 01` (direction `00` sinking, `01` rising; firmware 1.00.06 and earlier had no direction byte, and 1.00.07 leaves the lights dark if it is missing), the `a3` packets and `33 05 0c 00`, each padded to 20 bytes with an XOR checksum. An `a3` packet is `a3 <index> <17 data bytes>`; indices count from `00` and the last is `ff`. The joined data is `01 <packet count> 40 <record count>` then the records, zero padded. A colour record is `00 <n> R G B <n light indices>`; a brightness record is `01 <n> <0-100> <n light indices>`. Lights 0-4 are the ambient lights clockwise from 12 o'clock, 5 the bubble light. Status: `aa a5 <01|02>` carries four `<brightness> R G B` slots per group, and `aa 05 0c 01 <flow> <direction> 01` the flow rate. The constant `01` bytes around the flow rate are not decoded. The layout comes from two Tap-to-Run captures. Uploads built by `api/projector.py` were verified on an H1811 over AWS IoT (#326): single and several lights, per-light brightness (the bubble light included, which the app has no control for), flow rate, off as black, and a light change after a whole-projector colour. The projector applies uploads one at a time, so the integration merges changes made within `PROJECTOR_BATCH_SECONDS` (0.1 s), or while an upload is going out, into one.
+
+**Bubble light white.** The bubble light has a separate white emitter that only exactly `FF FF FF` lights; `FE` on any channel switches to mixed RGB. `BUBBLE_LIGHT_WHITE_MIN_CHANNEL` sends a bubble light colour with every channel at 250 or above as `FF FF FF`.
+
 **Named light toggles.** `NAMED_LIGHT_TOGGLE_SPECS` in `switch.py` lists the `*LightToggle` instances that become their own switch: `mainLightToggle`, `backgroundLightToggle`, `nebulaLightToggle`, `rippleLightToggle`, `sideLightToggle`, `bottomLightToggle`, `ambientLightToggle`, `wallWashingLightToggle`, `deskLightToggle` (H2800), `leftLightToggle`, `rightLightToggle`, `backLightToggle` (H605A/H605B) and `pillarLightToggle`, `baseLightToggle` (H607C) (#241, #306). Any other light-toggle instance is logged at debug level and skipped. These toggles are write-only: Govee reads them back as `""`. Ceiling-fan combos (`aa 42` / `aa 36`) and the `LIGHT_ZONE_FRAME_SKUS` ceiling lights (`aa 30`) report them in their AWS IoT push instead.
 
 **Ripple flow speed (H60B0).** The app sets the ripple lens speed with the ptReal frame `33 05 2c 01 03 <0-100>` (0 stops it). The Platform API has no capability for it and nothing reports it back. `RIPPLE_FLOW_SKUS` gates a "Ripple flow" number (`GoveeRippleFlowNumber`) that sends it through `async_set_ripple_flow`, over LAN when healthy, else the AWS IoT passthrough, and restores the last value set. The frame is from the H60B0 table posted on #211; verified on an H60B0 over LAN (2026-11): 10 slowed the ripple and 0 stopped it.
 
-**Exclusive light groups.** Some lamps never light certain parts together and switch the other parts off themselves. `EXCLUSIVE_LIGHT_TOGGLE_MODES` in `const.py` lists them by SKU: the H60B0 lights its bottom light or its ripple light, never both, and its side light with either. Because the toggles read back as `""`, the coordinator marks the other group off in `state.toggles` whenever a toggle is switched on, and a "Light mode" select (`GoveeLightModeSelectEntity`) switches on every toggle of the chosen group. Toggles in no group (the H60B0 side light) are never touched. Other SKUs, the H60B3 included, keep independent switches.
+**Light limits.** Some lamps light only so many parts at once and switch one off themselves when another comes on. `LIGHT_TOGGLE_LIMITS` in `const.py` lists them by SKU with the part each switch-on turns off: the H60B0 lights any two of ripple, side and bottom (checked on the lamp, 2026-12); over the limit, ripple on turns bottom off, bottom on turns ripple off, and side on turns bottom off. The coordinator mirrors that in `state.toggles` whenever a toggle is switched on. The earlier "Light mode" select (bottom or ripple) assumed the two could never be on together and was removed; setup deletes it. Other SKUs, the H60B3 included, keep independent switches.
 
 
 ## 10. Scene & DIY Modes
@@ -5151,7 +5206,7 @@ A model is not tied to one gateway: the H5110 and H5111 each appear behind two d
 
 `lastDeviceData` keys seen across all thermometer/hygrometer entries: `tem`, `tem2`, `hum`, `online`, `gwonline`, `lastTime`, `logTime`, `logType`, `read`, `bind`, `avgDayTem`, `avgDayHum`. `tem2` only appears on dual-probe models (H5112). The account's °C/°F preference (`fahOpen`) sits in `deviceSettings` for thermometers listed there.
 
-Since 2026-06 the account list's `deviceSettings` for every Wi-Fi device also carries an app-wide key set that says nothing about the model, kettle notification flags included (`boilWaterCompletedNotiOnOff`, `completionNotiOnOff`, `autoShutDownOnOff` on lights), alongside `appVersion`, `language`, `playState`, `wifiMac` and `wifiName`. Model-specific keys seen beyond it: `segmentCount` (H1A42, H6062, H6099, H7020, H702B, H7039, H7045, H707C, H805C), `sceneSeg` (H707C, H805C), `shapes` (H6061), `subDevices` (multi-part devices such as the H1310/H1370 fan lights, H60B2, H66A0/H66A1, H7105, H7152), `mcuHardVersion`/`mcuSoftVersion` (purifiers, heaters, humidifiers, dehumidifiers), `dspVersionSoft` (H607C, H60B3, H61F2, H6604, H707C, H70C2), `waterShortageOnOff` (humidifiers), `filterExpireOnOff` (H7124, H7126, H7129), `powerOffMemory` (H1250, H60A6), `installType` (H3500), `ic_sub_1`/`ic_sub_2` (H612D, H612F, H61B5), and `discriminator`/`manualCode` (Matter pairing data).
+Since 2026-06 the account list's `deviceSettings` for every Wi-Fi device also carries an app-wide key set that says nothing about the model, kettle notification flags included (`boilWaterCompletedNotiOnOff`, `completionNotiOnOff`, `autoShutDownOnOff` on lights), alongside `appVersion`, `language`, `playState`, `wifiMac` and `wifiName`. Model-specific keys seen beyond it: `segmentCount` (H1A42, H6062, H6099, H7020, H702B, H7039, H7045, H707A, H707B, H707C, H805C; present but 0 on the H6603 and H7033), `sceneSeg` (H707A, H707B, H707C, H805C), `shapes` (H6061, H6063, H6065), `subDevices` (multi-part devices such as the H1310/H1370 fan lights, H60B2, H66A0/H66A1, H7105, H7152), `mcuHardVersion`/`mcuSoftVersion` (purifiers, heaters, humidifiers, dehumidifiers), `dspVersionSoft` (H6063, H607C, H60B3, H61F2, H6603, H6604, H707C, H70C2), `waterShortageOnOff` (humidifiers), `filterExpireOnOff` (H7124, H7126, H7129), `powerOffMemory` (H1250, H60A6), `installType` (H3500), `ic_sub_1`/`ic_sub_2` (H612D, H612F, H61B5), `ecoModeOnOff` and a second set of Wi-Fi fields, `wifiHardVersionV2`/`wifiSoftVersionV2`/`wifiMacV2` (H6020), and `discriminator`/`manualCode` (Matter pairing data, §4.3b).
 
 ### 13.4 AWS IoT push shapes
 

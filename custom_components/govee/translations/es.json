@@ -1,4 +1,9 @@
 {
+  "exceptions": {
+    "bluetooth_only_unavailable": {
+      "message": "Este dispositivo solo Bluetooth no está listo para este comando. Espere a que un adaptador o proxy Bluetooth conectable lo detecte y termine el tiempo de espera entre reintentos. No hay alternativa en la nube."
+    }
+  },
   "config": {
     "flow_title": "{name}",
     "step": {
@@ -99,14 +104,18 @@
           "enable_diy_scenes": "Activar selector de escenas DIY",
           "expose_transport_entities": "Exponer sensores de conectividad de transporte por dispositivo",
           "enable_mqtt_control": "Enviar encendido, brillo y color por MQTT (más rápido, experimental)",
-          "lan_targets": "Direcciones IP o subredes LAN de dispositivos (avanzado)"
+          "lan_targets": "Direcciones IP o subredes LAN de dispositivos (avanzado)",
+          "enable_h6604_hdmi_signal": "Informar de la señal HDMI del H6604 por Bluetooth",
+          "ble_only_devices": "Dispositivos solo Bluetooth (avanzado)"
         },
         "data_description": {
           "api_temperature_unit": "Auto (predeterminado) usa primero la unidad de temperatura que tu cuenta de Govee indica para el dispositivo, después convierte los termómetros que se sabe que informan en Fahrenheit (por ejemplo H5179, H5109, H5110, H5111, H5053, H5075, H5100) y confía en el resto. Elige Fahrenheit si una lectura sigue pareciendo aproximadamente 1,8 veces demasiado alta (por ejemplo 74 en lugar de 23), o Celsius para no convertir nunca. La API de Govee omite la unidad, así que no siempre se puede detectar automáticamente.",
           "water_detector_poll_interval": "Cada cuánto se consultan los detectores de agua o fugas autónomos de Govee (p. ej. H5054) para ver si hay una fuga. Estos sensores solo RF no tienen canal de envío, por lo que una fuga puede tardar hasta ese intervalo en aparecer. Un valor menor reacciona antes, pero hace más llamadas a la API de la cuenta; súbelo si tienes muchos detectores. Rango: 60–3600 segundos, valor predeterminado: 120. Requiere inicio de sesión con correo y contraseña; se ignora si no tienes detectores de este tipo.",
           "enable_groups": "Muestra los grupos de dispositivos que creaste en la app de Govee como entidades de luz únicas. Un comando al grupo se envía una sola vez y la nube de Govee lo sincroniza con todos los miembros, así que se sincroniza mejor que agrupar las luces con helpers de Home Assistant. El estado es aproximado (los grupos no se pueden sondear) y las luces en grupo solo admiten encendido, brillo y color.",
           "enable_mqtt_control": "Envía los comandos de encendido, brillo y color por el canal MQTT de Govee en lugar de la API REST en la nube, lo que reduce la latencia y evita los límites de velocidad de REST. Requiere inicio de sesión con correo y contraseña (credenciales MQTT). Si MQTT no está disponible, vuelve automáticamente a REST. Experimental: usa un canal no documentado; desactívalo si los comandos se comportan de forma inesperada.",
-          "lan_targets": "Solo es necesario cuando los dispositivos Govee compatibles con LAN están en una subred o VLAN distinta a la de Home Assistant, de modo que el escaneo de descubrimiento local no llega a ellos. Introduce una lista separada por comas con IPs de dispositivos (10.20.0.51), direcciones de difusión (10.20.0.255) o subredes en CIDR (10.20.0.0/24, /24 o más específico). Las subredes se escanean dispositivo por dispositivo, ya que la mayoría de los routers descartan los broadcasts entre VLAN. Déjalo en blanco si todos los dispositivos comparten la red de Home Assistant. Avanzado: si un dispositivo sigue sin encontrarse porque su respuesta de escaneo no puede cruzar la VLAN, fíjalo con device_id=ip (AA:BB:CC:DD:EE:FF:00:11=10.20.0.51) para omitir el descubrimiento para ese dispositivo. Añade un ! final (=10.20.0.51!) solo para firmware que acepta comandos LAN pero nunca responde a una lectura de estado — esto desactiva todas las comprobaciones de estado LAN del dispositivo, de modo que una IP incorrecta parecerá que funciona mientras el dispositivo nunca responde. Introduce off para desactivar por completo la detección LAN y el control local."
+          "lan_targets": "Solo es necesario cuando los dispositivos Govee compatibles con LAN están en una subred o VLAN distinta a la de Home Assistant, de modo que el escaneo de descubrimiento local no llega a ellos. Introduce una lista separada por comas con IPs de dispositivos (10.20.0.51), direcciones de difusión (10.20.0.255) o subredes en CIDR (10.20.0.0/24, /24 o más específico). Las subredes se escanean dispositivo por dispositivo, ya que la mayoría de los routers descartan los broadcasts entre VLAN. Déjalo en blanco si todos los dispositivos comparten la red de Home Assistant. Avanzado: si un dispositivo sigue sin encontrarse porque su respuesta de escaneo no puede cruzar la VLAN, fíjalo con device_id=ip (AA:BB:CC:DD:EE:FF:00:11=10.20.0.51) para omitir el descubrimiento para ese dispositivo. Añade un ! final (=10.20.0.51!) solo para firmware que acepta comandos LAN pero nunca responde a una lectura de estado — esto desactiva todas las comprobaciones de estado LAN del dispositivo, de modo que una IP incorrecta parecerá que funciona mientras el dispositivo nunca responde. Introduce off para desactivar por completo la detección LAN y el control local.",
+          "enable_h6604_hdmi_signal": "Añade un sensor de señal HDMI a cada AI Sync Box 2 (H6604), leído por Bluetooth aproximadamente una vez por consulta. Indica si la entrada HDMI seleccionada tiene imagen; la caja sigue encendida en modo vídeo cuando no la tiene. Una conexión abierta solo para una lectura se cierra de inmediato. Requiere un adaptador o proxy Bluetooth conectable al alcance de la caja.",
+          "ble_only_devices": "Solo para una AI Sync Box H6604 que la nube de Govee ya no lista, por ejemplo tras vincularla a Matter. Introduce su ID de dispositivo Govee (AA:BB:CC:DD:EE:FF:00:11) o la MAC Bluetooth (AA:BB:CC:DD:EE:FF), separados por comas. Obtiene un interruptor DreamView que la devuelve a la sincronización de vídeo por Bluetooth, mediante un adaptador conectable o un proxy Bluetooth de ESPHome al alcance. Déjalo en blanco en caso contrario."
         }
       },
       "kettle_slots": {
@@ -142,7 +151,8 @@
       "unknown_lan_device": "Una anulación device_id=ip indica un dispositivo que no pertenece a esta cuenta de Govee. Copia el ID del dispositivo exactamente como aparece en el diagnóstico del dispositivo (por ejemplo, AA:BB:CC:DD:EE:FF:00:11).",
       "duplicate_slot_label": "Dos ranuras tienen la misma etiqueta.",
       "reserved_slot_label": "Esta etiqueta es un modo integrado, Manual o Apagado.",
-      "slot_label_too_long": "Usa como máximo 40 caracteres."
+      "slot_label_too_long": "Usa como máximo 40 caracteres.",
+      "invalid_ble_only_devices": "Uno de los dispositivos solo Bluetooth no es una MAC Bluetooth (AA:BB:CC:DD:EE:FF) ni un ID de dispositivo Govee (AA:BB:CC:DD:EE:FF:00:11)."
     },
     "abort": {
       "kettle_unavailable": "El hervidor ya no está disponible. Vuelve a abrir las opciones."
@@ -157,18 +167,43 @@
         "name": "Segmento {segment_index}"
       },
       "govee_grouped_segment": {
-        "name": "Segmentos de {device_name}"
+        "name": "Segmentos"
+      },
+      "govee_ripple": {
+        "name": "Luz ondulante"
+      },
+      "govee_bottom": {
+        "name": "Luz inferior"
+      },
+      "govee_side": {
+        "name": "Luz lateral"
       }
     },
     "number": {
       "govee_ripple_flow": {
         "name": "Flujo ondulante"
       },
+      "govee_sound_volume": {
+        "name": "Volumen"
+      },
       "govee_music_sensitivity": {
         "name": "Sensibilidad del modo música"
+      },
+      "kettle_keep_warm_duration": {
+        "name": "Duración de mantener caliente"
+      },
+      "kettle_preset_temperature": {
+        "name": "Temperatura {mode}"
       }
     },
     "select": {
+      "govee_bubble_direction": {
+        "name": "Dirección de las burbujas",
+        "state": {
+          "rising": "Ascendente",
+          "sinking": "Descendente"
+        }
+      },
       "govee_scene_select": {
         "name": "Escena"
       },
@@ -199,13 +234,6 @@
           "all_game": "Todo, juego"
         }
       },
-      "govee_light_mode": {
-        "name": "Modo de luz",
-        "state": {
-          "bottom": "Luz inferior",
-          "ripple": "Luz ondulante"
-        }
-      },
       "kettle_brew_mode": {
         "name": "Modo de preparación",
         "state": {
@@ -217,7 +245,11 @@
           "oolong_tea": "Té oolong",
           "coffee": "Café",
           "black_tea_boil": "Té negro / hervir",
-          "manual": "Manual"
+          "manual": "Manual",
+          "m1": "M1",
+          "m2": "M2",
+          "m3": "M3",
+          "m4": "M4"
         }
       },
       "ice_maker_size": {
@@ -233,7 +265,7 @@
     },
     "switch": {
       "govee_plug": {
-        "name": "{device_name}"
+        "name": "Enchufe"
       },
       "govee_night_light": {
         "name": "Luz nocturna"
@@ -289,6 +321,15 @@
       "govee_right_light": {
         "name": "Luz derecha"
       },
+      "govee_sound": {
+        "name": "Sonido"
+      },
+      "govee_left_side": {
+        "name": "Lado izquierdo"
+      },
+      "govee_right_side": {
+        "name": "Lado derecho"
+      },
       "govee_back_light": {
         "name": "Luz trasera"
       },
@@ -300,6 +341,15 @@
       },
       "ice_maker_precool": {
         "name": "Preenfriado"
+      },
+      "kettle_keep_warm_switch": {
+        "name": "Mantener caliente"
+      },
+      "kettle_beep": {
+        "name": "Aviso sonoro"
+      },
+      "kettle_power": {
+        "name": "Encendido"
       }
     },
     "sensor": {
@@ -394,6 +444,9 @@
             "name": "Motivos de apagado"
           }
         }
+      },
+      "kettle_scheduled_start": {
+        "name": "Inicio programado"
       }
     },
     "binary_sensor": {
@@ -421,6 +474,9 @@
       "govee_occupancy": {
         "name": "Ocupación"
       },
+      "hdmi_signal": {
+        "name": "Señal HDMI"
+      },
       "leak_online": {
         "name": "LoRa"
       },
@@ -441,11 +497,17 @@
       },
       "ice_maker_bin_removed": {
         "name": "Cubeta de hielo retirada"
+      },
+      "kettle_no_water": {
+        "name": "Sin agua"
+      },
+      "kettle_fault": {
+        "name": "Avería"
       }
     },
     "fan": {
       "govee_fan": {
-        "name": "{device_name}",
+        "name": "Ventilador",
         "state_attributes": {
           "preset_mode": {
             "state": {
@@ -465,7 +527,7 @@
     },
     "humidifier": {
       "govee_humidifier": {
-        "name": "{device_name}",
+        "name": "Humidificador",
         "state_attributes": {
           "mode": {
             "state": {
@@ -531,7 +593,11 @@
           "oolong_tea": "Té oolong",
           "coffee": "Café",
           "black_tea_boil": "Té negro / hervir",
-          "manual": "Manual"
+          "manual": "Manual",
+          "m1": "M1",
+          "m2": "M2",
+          "m3": "M3",
+          "m4": "M4"
         }
       }
     }

@@ -7,21 +7,29 @@ design, like ``GoveeDeviceState`` in ``state.py``.
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
 import re
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Final, cast
 
 from homeassistant.helpers.device_registry import DeviceInfo
 
 from ..const import (
     BFF_SEGMENT_COUNT_SKUS,
-    EXCLUSIVE_LIGHT_TOGGLE_MODES,
+    BOTTOM_LIGHT_SKUS,
+    LIGHT_TOGGLE_LIMITS,
     MAIN_LIGHT_TOGGLE_SKUS,
     FRAME_DREAMVIEW_SKUS,
     MOVIE_MODE_DREAMVIEW_SKUS,
     MULTI_OUTLET_MQTT_SKUS,
     RIPPLE_FLOW_SKUS,
+    RIPPLE_LIGHT_SKUS,
+    SIDE_LIGHT_SKUS,
+    SIDE_SWITCH_SKUS,
     SKU_SEGMENT_OVERRIDES,
+    SOUND_VOLUME_SKUS,
 )
 from .state import _coerce_int
 
@@ -44,18 +52,41 @@ PRESENCE_SENSOR_SKUS = frozenset({"H5127"})
 # therefore SKU-locked, issue #114 follow-up.
 PUMP_DEHUMIDIFIER_SKUS = frozenset({"H7152"})
 
-# Dehumidifiers whose ``aa 10 81`` status frames carry a packed temperature and
-# humidity reading (no capability exists for either). The H7152 first, then the
-# tank-only H7151 with the same layout (#283). Separate from
-# PUMP_DEHUMIDIFIER_SKUS because the H7151 has no pump or hose. H7150: no data.
-FRAME_CLIMATE_DEHUMIDIFIER_SKUS = frozenset({"H7152", "H7151"})
+# Dehumidifiers whose ``aa 10`` status frames carry a packed temperature and
+# humidity reading (no capability exists for either), mapped to the frame's
+# sub-type byte. The H7152 first, then the tank-only H7151 with the same layout
+# (#283), both ``aa 10 81``. The H7150 sends the same packing as ``aa 10 01``
+# (captured live: 21.5 degC / 56.6 % against a room sensor at 22.7 degC / 55-57 %).
+# Separate from PUMP_DEHUMIDIFIER_SKUS because the H7150/H7151 have no pump or hose.
+# The sensors are created by SKU for all three, as for the H7152 from the start:
+# they need account login (AWS IoT) and stay unknown with an API key only (README).
+FRAME_CLIMATE_DEHUMIDIFIER_SUBTYPES: Final[MappingProxyType[str, int]] = MappingProxyType(
+    {"H7152": 0x81, "H7151": 0x81, "H7150": 0x01}
+)
+FRAME_CLIMATE_DEHUMIDIFIER_SKUS = frozenset(FRAME_CLIMATE_DEHUMIDIFIER_SUBTYPES)
+
+# Dehumidifiers whose ``aa 17`` status frame carries the bucket switch as a live
+# flag at byte 5: ``0x01`` while the bucket is full or pulled out, ``0x00`` once
+# it is back in place. Captured live on an H7150 with status queries every 10 s:
+# byte 5 was the only byte that changed in any frame while the bucket was out.
+# Unlike the OpenAPI ``waterFullEvent`` push it clears itself, and it arrives
+# with every status push. Not seen on the H7151/H7152 (the H7152 keeps its pump
+# fault at byte 12 of the same frame).
+TANK_FRAME_DEHUMIDIFIER_SKUS = frozenset({"H7150"})
 
 # Kettles whose AWS IoT push (``sta`` temperatures and BLE-format status
 # frames, see kettle/frames.py) is decoded. Verified on the H7175 and the
-# H7170 (#278, same frames, correct 104-212 F on hardware): the H717A shares
-# the capability family but its frames are unknown, so its pushes are handled
-# as before.
-KETTLE_FRAME_SKUS = frozenset({"H7170", "H7175"})
+# H7170 (#278, same frames, correct 104-212 F on hardware). H7173 uses the same
+# capability family and AA frames; added for target temperature + presets.
+KETTLE_FRAME_SKUS = frozenset({"H7170", "H7175", "H7173"})
+# Kettles with the H717A's frame layout (same opcodes, one-byte presets, a
+# schedule frame; decode_h717a_frames), from a live capture on 2026-12-12.
+KETTLE_H717A_FRAME_SKUS = frozenset({"H717A"})
+# Mode names the Govee app shows where the capability only says "M1".."M4"
+# (H717A app, 2026-12-12: the same four presets as the H7175, another order).
+KETTLE_MODE_NAMES: dict[str, dict[str, str]] = {
+    "H717A": {"M1": "Black Tea/Boil", "M2": "Green Tea", "M3": "Oolong Tea", "M4": "Coffee"},
+}
 
 # Smart outlets that report live voltage/current/power/energy over AWS IoT
 # push frames rather than any capability (issue #200). Detection is
@@ -593,30 +624,80 @@ class GoveeDevice:
         )
 
     @property
-    def light_toggle_modes(self) -> dict[str, tuple[str, ...]]:
-        """Mutually exclusive groups of named light toggles, by mode key.
+    def supports_sound_volume(self) -> bool:
+        """Whether the speaker can be controlled and read: volume, sound on/off (``SOUND_VOLUME_SKUS``).
 
-        From ``EXCLUSIVE_LIGHT_TOGGLE_MODES`` (H60B0: bottom or ripple, never
-        both; side runs with either), keeping only the toggles this device
-        advertises. Empty unless at least two modes are left, since one group
-        alone has nothing to be exclusive with. Groups never have light modes.
+        Groups have no ptReal channel.
+        """
+        return not self.is_group and self.sku.upper() in SOUND_VOLUME_SKUS
+
+    @property
+    def supports_side_switch(self) -> bool:
+        """Whether the left and right sides switch with ``33 33`` (``SIDE_SWITCH_SKUS``, #355).
+
+        Groups have no ptReal channel.
+        """
+        return not self.is_group and self.sku.upper() in SIDE_SWITCH_SKUS
+
+    @property
+    def supports_ripple_light(self) -> bool:
+        """Whether the ripple light's colour and brightness can be set (``RIPPLE_LIGHT_SKUS``).
+
+        Needs the ``rippleLightToggle`` that switches it; groups have no
+        ptReal channel.
+        """
+        return (
+            not self.is_group
+            and self.sku.upper() in RIPPLE_LIGHT_SKUS
+            and "rippleLightToggle" in self.named_light_toggle_instances
+        )
+
+    @property
+    def supports_bottom_light(self) -> bool:
+        """Whether the bottom light's colour temperature and brightness can be set (``BOTTOM_LIGHT_SKUS``).
+
+        Needs the ``bottomLightToggle`` that switches it; groups have no
+        ptReal channel.
+        """
+        return (
+            not self.is_group
+            and self.sku.upper() in BOTTOM_LIGHT_SKUS
+            and "bottomLightToggle" in self.named_light_toggle_instances
+        )
+
+    @property
+    def supports_side_light(self) -> bool:
+        """Whether the side light's segments can be set together (``SIDE_LIGHT_SKUS``).
+
+        Needs the ``sideLightToggle`` that switches it; groups have no ptReal
+        channel.
+        """
+        return (
+            not self.is_group
+            and self.sku.upper() in SIDE_LIGHT_SKUS
+            and "sideLightToggle" in self.named_light_toggle_instances
+        )
+
+    def light_toggle_turned_off_by(self, instance: str, lit: Collection[str]) -> str | None:
+        """The named light the fixture switches off when ``instance`` comes on (``LIGHT_TOGGLE_LIMITS``).
+
+        Args:
+            instance: The toggle being switched on.
+            lit: Toggles known to be on, ``instance`` included.
+
+        Returns:
+            The toggle that goes off, or None when the limit is not exceeded or
+            the fixture has none.
         """
         if self.is_group:
-            return {}
+            return None
+        limit, turned_off = LIGHT_TOGGLE_LIMITS.get(self.sku.upper(), (0, {}))
+        other = turned_off.get(instance)
+        if other is None:
+            return None
         advertised = set(self.named_light_toggle_instances)
-        modes = {
-            mode: tuple(t for t in toggles if t in advertised)
-            for mode, toggles in EXCLUSIVE_LIGHT_TOGGLE_MODES.get(self.sku.upper(), {}).items()
-        }
-        modes = {mode: toggles for mode, toggles in modes.items() if toggles}
-        return modes if len(modes) >= 2 else {}
-
-    def light_toggles_turned_off_by(self, instance: str) -> tuple[str, ...]:
-        """Toggles the device switches off itself when ``instance`` is switched on."""
-        modes = self.light_toggle_modes
-        if not any(instance in toggles for toggles in modes.values()):
-            return ()
-        return tuple(t for toggles in modes.values() if instance not in toggles for t in toggles)
+        on = {toggle for toggle in lit if toggle in turned_off and toggle in advertised} | {instance}
+        return other if len(on) > limit and other in on else None
 
     @property
     def supports_main_light_toggle(self) -> bool:
@@ -724,8 +805,28 @@ class GoveeDevice:
 
     @property
     def decodes_kettle_frames(self) -> bool:
-        """Whether this kettle's AWS IoT push is decoded (KETTLE_FRAME_SKUS)."""
-        return self.is_kettle and self.sku.upper() in KETTLE_FRAME_SKUS
+        """Whether this kettle's AWS IoT push is decoded (either frame layout)."""
+        return self.kettle_frame_layout is not None
+
+    @property
+    def kettle_frame_layout(self) -> str | None:
+        """``"h7175"`` (KETTLE_FRAME_SKUS), ``"h717a"`` (KETTLE_H717A_FRAME_SKUS) or None."""
+        if not self.is_kettle:
+            return None
+        sku = self.sku.upper()
+        if sku in KETTLE_FRAME_SKUS:
+            return "h7175"
+        return "h717a" if sku in KETTLE_H717A_FRAME_SKUS else None
+
+    @property
+    def has_kettle_controls(self) -> bool:
+        """Whether this kettle gets the water heater and Brew mode over the cloud API.
+
+        Any kettle declaring ``sliderTemperature`` or ``workMode`` options
+        (the H717A as well as the frame-decoded H7170/H7175); the frame-based
+        status entities stay gated on :attr:`decodes_kettle_frames`.
+        """
+        return self.is_kettle and (self.supports_kettle_temperature or bool(self.get_kettle_mode_options()))
 
     @property
     def is_ice_maker(self) -> bool:
@@ -823,6 +924,27 @@ class GoveeDevice:
         )
 
     @property
+    def supports_tank_frame(self) -> bool:
+        """Check if device reports its bucket switch in AWS IoT status frames (H7150).
+
+        The ``aa 17`` frame's byte 5 is a live level flag (full or pulled out),
+        so the water-tank sensor follows the bucket on every status push instead
+        of relying on the edge-only OpenAPI ``waterFullEvent``, which can go
+        silent for days. SKU-locked (``TANK_FRAME_DEHUMIDIFIER_SKUS``).
+        """
+        return self.sku.upper() in TANK_FRAME_DEHUMIDIFIER_SKUS
+
+    @property
+    def frame_climate_subtype(self) -> int | None:
+        """Sub-type byte of the ``aa 10`` temperature/humidity frame, or None.
+
+        ``0x81`` on the H7151/H7152, ``0x01`` on the H7150; None for devices
+        whose frames carry no climate reading
+        (``FRAME_CLIMATE_DEHUMIDIFIER_SUBTYPES``).
+        """
+        return FRAME_CLIMATE_DEHUMIDIFIER_SUBTYPES.get(self.sku.upper())
+
+    @property
     def supports_pump_state(self) -> bool:
         """Check if device can report a pump-fault flag (H7152 "Max").
 
@@ -881,9 +1003,9 @@ class GoveeDevice:
     @property
     def supports_temperature_sensor(self) -> bool:
         """Check if device exposes a sensorTemperature property (e.g. H5109,
-        H5179), or is a pump-model dehumidifier (H7152) whose AWS IoT push
+        H5179), or is a dehumidifier (H7150/H7151/H7152) whose AWS IoT push
         frames carry a reverse-engineered live temperature reading — no
-        capability exists for that one at all, see
+        capability exists for those at all, see
         GoveeDeviceState.update_temperature_from_frames. The capability path
         is read-only — surfaced as an HA sensor either way."""
         if self.sku.upper() in FRAME_CLIMATE_DEHUMIDIFIER_SKUS:
@@ -896,9 +1018,9 @@ class GoveeDevice:
     @property
     def supports_humidity_sensor(self) -> bool:
         """Check if device exposes a sensorHumidity property, or is a
-        pump-model dehumidifier (H7152) whose AWS IoT push frames carry a
+        dehumidifier (H7150/H7151/H7152) whose AWS IoT push frames carry a
         reverse-engineered live humidity reading alongside temperature — no
-        capability exists for that one at all, see
+        capability exists for those at all, see
         GoveeDeviceState.update_temperature_from_frames."""
         if self.sku.upper() in FRAME_CLIMATE_DEHUMIDIFIER_SKUS:
             return True
@@ -1280,10 +1402,11 @@ class GoveeDevice:
         result: list[dict[str, Any]] = []
         for wm_opt in (fields.get("workMode") or {}).get("options", []):
             name = str(wm_opt.get("name") or "").strip()
+            entry = mode_values.get(name, {})
+            name = KETTLE_MODE_NAMES.get(self.sku.upper(), {}).get(name, name)
             work_mode = _coerce_int(wm_opt.get("value"))
             if not name or work_mode is None:
                 continue
-            entry = mode_values.get(name, {})
             nested = [_coerce_int(o.get("value")) for o in entry.get("options") or [] if isinstance(o, dict)]
             slots = [value for value in nested if value is not None]
             base = re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
@@ -1628,6 +1751,55 @@ class GoveeDevice:
         )
         return replace(self, capabilities=(*self.capabilities, cap))
 
+    def with_synthetic_color_temp(self, min_kelvin: int, max_kelvin: int) -> GoveeDevice:
+        """Return a copy with a colorTemperatureK capability added when the API omitted it.
+
+        Args:
+            min_kelvin: Lowest colour temperature the device accepts.
+            max_kelvin: Highest colour temperature the device accepts.
+
+        Returns:
+            This device unchanged when it already has colorTemperatureK, else
+            a copy with a synthesised capability for that range.
+        """
+        if self.supports_color_temp:
+            return self
+        cap = GoveeCapability(
+            type=CAPABILITY_COLOR_SETTING,
+            instance=INSTANCE_COLOR_TEMP,
+            parameters={"dataType": "INTEGER", "range": {"min": min_kelvin, "max": max_kelvin}},
+        )
+        return replace(self, capabilities=(*self.capabilities, cap))
+
+    def with_synthetic_segments(self, count: int) -> GoveeDevice:
+        """Return a copy with segment colour and brightness capabilities added (#326).
+
+        Args:
+            count: Number of individually addressable lights.
+
+        Returns:
+            This device unchanged when it already advertises segments, else a
+            copy with synthesised segmentedColorRgb and segmentedBrightness
+            capabilities.
+        """
+        if self.supports_segments:
+            return self
+        segment_field = {"fieldName": "segment", "elementRange": {"min": 0, "max": count - 1}}
+        color = GoveeCapability(
+            type=CAPABILITY_SEGMENT_COLOR,
+            instance=INSTANCE_SEGMENT_COLOR,
+            parameters={"dataType": "STRUCT", "fields": [segment_field]},
+        )
+        brightness = GoveeCapability(
+            type=CAPABILITY_SEGMENT_COLOR,
+            instance=INSTANCE_SEGMENT_BRIGHTNESS,
+            parameters={
+                "dataType": "STRUCT",
+                "fields": [segment_field, {"fieldName": "brightness", "range": {"min": 0, "max": 100}}],
+            },
+        )
+        return replace(self, capabilities=(*self.capabilities, color, brightness))
+
     @classmethod
     def from_api_response(cls, data: dict[str, Any]) -> GoveeDevice:
         """Create GoveeDevice from API response data.
@@ -1711,6 +1883,43 @@ class GoveeDevice:
         if hub_device_id:
             device = replace(device, hub_device_id=hub_device_id)
         return device
+
+    @classmethod
+    def synthetic_ble_only(cls, device_id: str, sku: str, name: str) -> GoveeDevice:
+        """Build a GoveeDevice for a device controlled over Bluetooth only.
+
+        Used for devices the Developer API does not list (an H6604 paired to
+        Matter disappears from it). Carries only DreamView, the one control
+        its BLE transport sends that no other integration can: there is no
+        state readback, so a power or light entity could not show the truth,
+        and a Matter-paired box already gets those from Matter.
+
+        Args:
+            device_id: Govee device ID or BLE MAC the user entered.
+            sku: Model to build the device as.
+            name: Default device name.
+
+        Returns:
+            A light-type device with a DreamView toggle capability.
+        """
+        return cls.from_api_response(
+            {
+                "device": device_id,
+                "sku": sku,
+                "deviceName": name,
+                "type": DEVICE_TYPE_LIGHT,
+                "capabilities": [
+                    {
+                        "type": CAPABILITY_TOGGLE,
+                        "instance": INSTANCE_DREAMVIEW,
+                        "parameters": {
+                            "dataType": "ENUM",
+                            "options": [{"name": "on", "value": 1}, {"name": "off", "value": 0}],
+                        },
+                    },
+                ],
+            }
+        )
 
     @classmethod
     def synthetic_probe_thermometer(cls, device_id: str, sku: str, name: str) -> GoveeDevice:

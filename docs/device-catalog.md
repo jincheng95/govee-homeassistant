@@ -1,6 +1,6 @@
 # Device catalog from submitted diagnostics
 
-Everything below was read out of the diagnostics downloads (and inline dumps) attached to issues and pull requests in two passes: 2026-03-06 → 2026-09-06 (67 files, 107 SKUs) and 2026-05-24 → 2026-11-24 (109 attachments: 86 readable diagnostics, a LAN-discovery excerpt, 17 logs and exports, and 5 files their uploaders had deleted). 148 SKUs in all. It records what Govee's APIs actually returned for each model, not what the integration supports; see the README for the support table and `govee-protocol-reference.md` for protocol detail. Device names, ids, MAC and IP addresses, Wi-Fi names, BLE names and user-named snapshots/DIY scenes from the captures are left out on purpose.
+Everything below was read out of the diagnostics downloads (and inline dumps) attached to issues and pull requests in two passes: 2026-03-06 → 2026-09-06 (67 files, 107 SKUs) and 2026-05-24 → 2026-11-24 (109 attachments: 86 readable diagnostics, a LAN-discovery excerpt, 17 logs and exports, and 5 files their uploaders had deleted). A third pass on 2026-12-22 re-read 16 of the downloads and added 20 models. 169 SKUs in all. It records what Govee's APIs actually returned for each model, not what the integration supports; see the README for the support table and `govee-protocol-reference.md` for protocol detail. Device names, ids, MAC and IP addresses, Wi-Fi names, BLE names and user-named snapshots/DIY scenes from the captures are left out on purpose.
 
 How to read an entry:
 
@@ -14,7 +14,7 @@ How to read an entry:
 - **Event push** — instances and state names seen on the official OpenAPI events channel.
 - **Seen in** — the issues/PRs the captures came from.
 
-Models the account list knows but the Developer API never returned in a capture that lists every API device (no `type`, no capabilities — they are BLE-only or simply not enabled for the public API): H3351, H3500, H3510, H5086, H5104, H5122, H5126, H5129, H6006, H605C, H616C, H7057, H7075, H7094, H7105, H7162, H8057, H805C. H6046 and H61B5 were on this list after the first pass; the newer captures (#241 for the H6046) show the Developer API returning both as full RGBIC lights. Entries marked "presence unknown" come from captures that hold only the devices the integration created, so they can't tell an unreturned model from an unsupported one.
+Models the account list knows but the Developer API never returned in a capture that lists every API device (no `type`, no capabilities — they are BLE-only or simply not enabled for the public API): H3351, H3500, H3510, H5086, H5104, H5122, H5126, H5129, H6006, H605C, H616C, H7057, H7075, H7094, H7105, H7162, H8022, H8057, H805C. H6046 and H61B5 were on this list after the first pass; the newer captures (#241 for the H6046) show the Developer API returning both as full RGBIC lights. Entries marked "presence unknown" come from captures that hold only the devices the integration created, or a single device, so they can't tell an unreturned model from an unsupported one.
 
 Since 2026-06 the account list's `deviceSettings` for Wi-Fi devices also carries an app-wide key set that says nothing about the model: `address`, `appVersion`, `autoShutDownOnOff`, `bleName`, `boilWaterCompletedNotiOnOff`, `completionNotiOnOff`, `device`, `deviceName`, `ic`, `language`, `matterId`, `pactCode`, `pactType`, `playState`, `secretCode`, `sku`, `supportBleBroadV3`, `supportEnc`, `topic`, `versionHard`, `versionSoft`, `wifiFuncList`, `wifiHardVersion`, `wifiMac`, `wifiName`, `wifiSoftVersion` (the kettle flags appear on lights too). Entries call it "the common Wi-Fi key set" and list only the keys beyond it.
 
@@ -163,6 +163,35 @@ Developer API presence unknown (seen only in the account list; the capture holds
 
 Account (BFF) list: yes (census row only; the capture has no key dump for it).
 
+## H1811
+
+Developer API type `devices.types.light`; seen in #326.
+
+Capabilities:
+
+- `color_setting/colorRgb` — range 0–16777215
+- `dynamic_scene/diyScene`
+- `dynamic_scene/lightScene`
+- `dynamic_scene/snapshot` — user-named options only
+- `on_off/powerSwitch` — options on=1, off=0
+- `range/brightness` — range 1–100; unit.percent
+
+No segment capability is advertised, although the app sets five ambient lights and a bubble light one by one (see the `PTREAL_ONLY_SEGMENT_SKUS` row in `govee-protocol-reference.md` §9.8).
+
+State readback: `brightness`=14/31/100, `colorRgb`=3482866/16752371/16776954, `online`=true, `powerSwitch`=1; returns `""` for `diyScene`, `lightScene`, `snapshot`.
+
+Account (BFF) list: yes — the common Wi-Fi key set plus `subDevices`; `ic` is 5 (the ambient lights); `lastDeviceData` keys: `online`.
+
+AWS IoT push `state` keys: `brightness`, `color`, `colorTemInKelvin`, `mode`, `onOff`, `result`, `sta`; `op.command` frame headers: `aa05`, `aa11`, `aa12`, `aa23`, `aa34`, `aaa5`.
+
+Rejected commands: `segmentedColorRgb` sent directly → code 400 "devices not support this instance".
+
+Rejected or unconfirmed commands (`recent_commands`):
+
+- lan power, brightness and colour → device reported a different value than was sent (the cloud send that followed returned success)
+
+Firmware 1.00.07 added a bubble direction byte to the light upload and status (`<flow> <direction> 01`, `00` sinking, `01` rising); the earlier layout stores the lights but leaves them dark on it.
+
 ## H1A42
 
 Developer API type `devices.types.light`; seen in #261.
@@ -212,6 +241,12 @@ Account (BFF) list: yes — `deviceSettings` carries `address`, `bleName`, `devi
 Not returned by the Developer API; seen in #102, #114, #214.
 
 Account (BFF) list: yes — `deviceSettings` carries `address`, `bleName`, `deviceName`, `ic`, `matterId`, `pactCode`, `pactType`, `supportBleBroadV3`, `supportEnc`, `topic`, `versionHard`, `versionSoft`, `wifiFuncList`, `wifiSoftVersion`; `lastDeviceData` keys: `online`. Newer captures add `spec`.
+
+## H3511
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `spec`; `lastDeviceData` keys: `online`.
 
 ## H5053
 
@@ -538,6 +573,8 @@ Account (BFF) list: yes — `deviceSettings` carries `address`, `bleName`, `devi
 
 Developer API type `devices.types.light`; seen in #131, #150, #158, #203, #281.
 
+Direct BLE (field-tested on hardware with state read-back): plaintext frames, sends a constant advertisement from the address one above the MAC in its cloud ID, brightness 0–100, and takes colour only in mode `0x0D` (`0x02` is rejected).
+
 Capabilities:
 
 - `color_setting/colorRgb` — range 0–16777215
@@ -612,6 +649,12 @@ State readback: `brightness`=1/100, `colorRgb`=0/16777215, `colorTemperatureK`=0
 Account (BFF) list: yes — `deviceSettings` carries `address`, `bleName`, `deviceName`, `ic`, `matterId`, `pactCode`, `pactType`, `supportEnc`, `topic`, `versionHard`, `versionSoft`, `wifiFuncList`, `wifiSoftVersion`; `lastDeviceData` keys: `online`.
 
 AWS IoT push `state` keys: `brightness`, `color`, `colorTemInKelvin`, `mode`, `onOff`, `result`, `sta`.
+
+## H6020
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `ecoModeOnOff`, `wifiHardVersionV2`, `wifiMacV2`, `wifiSoftVersionV2`; `lastDeviceData` keys: `online`.
 
 ## H6022
 
@@ -802,6 +845,18 @@ Developer API presence unknown (seen only in the account list; the capture holds
 
 Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `segmentCount`; `lastDeviceData` keys: `online`.
 
+## H6063
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `dspVersionSoft`, `shapes`, `subDevices`; `lastDeviceData` keys: `online`.
+
+## H6065
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `shapes`; `lastDeviceData` keys: `online`.
+
 ## H6072
 
 Developer API type `devices.types.light`; LAN API reachable in at least one capture; seen in #60, #198, #241.
@@ -905,6 +960,20 @@ Capabilities:
 State readback: `brightness`=30, `colorRgb`=16777215, `colorTemperatureK`=0, `online`=true, `powerSwitch`=1; returns `""` for `diyScene`, `gradientToggle`, `lightScene`, `musicMode`, `segmentedBrightness`, `segmentedColorRgb`.
 
 Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `spec`; `lastDeviceData` keys: `online`.
+
+Segments: the integration clamps the API's 15 to 6. Segment color and brightness go as masked ptReal frames (`PTREAL_BATCH_SEGMENT_SKUS`), hardware-verified: `33 05 15 01 <R> <G> <B> 00 00 00 00 00 <mask>` and `33 05 15 02 <0-100> <mask>`, mask bit i = segment i, several frames per message. Changes made within 0.1 s share one message, over LAN when healthy, else AWS IoT; if neither can carry it, the cloud API is used.
+
+## H6092
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `subDevices`; `lastDeviceData` keys: `online`.
+
+## H6093
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `subDevices`; `lastDeviceData` keys: `online`.
 
 ## H6095
 
@@ -1044,6 +1113,14 @@ State readback: `online`=false; returns `""` for `bottomLightToggle`, `brightnes
 Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top); `lastDeviceData` keys: `online`.
 
 AWS IoT push `state` keys: `brightness`, `color`, `colorTemInKelvin`, `mode`, `onOff`, `result`, `sta`; `op.command` frame headers: `aa05`, `aa11`, `aa12`, `aa23`, `aa41`, `aa42`, `aaa5`.
+
+Ripple light: a separate **Ripple** light sets the main bulb's color, color temperature (2700–6500 K) and brightness with `33 05 2c 01 01 <R> <G> <B> <Kelvin, 00 00 for a color>` and `33 05 2c 01 02 <1-100>` (`RIPPLE_LIGHT_SKUS`, frames from the #211 table), in one message over LAN when healthy, else AWS IoT; on/off is `rippleLightToggle`, and the light replaces the earlier Ripple light switch (setup removes it). The whole-lamp color also recolors the side light.
+
+Side light: a separate **Side** light sets all side segments at once with the side-light frames below and every segment in the mask, and updates the segment lights to match; on/off is `sideLightToggle`, and it replaces the Side light switch. Any two of the ripple, side and bottom lights can be on (`LIGHT_TOGGLE_LIMITS`): over the limit, ripple on turns bottom off, bottom on turns ripple off, side on turns bottom off. The former Light mode select is removed.
+
+Bottom light: a separate **Bottom** light sets the down light's color temperature (2700–6500 K) and brightness with `33 05 2c 03 01 <Kelvin>` (no RGB bytes) and `33 05 2c 03 02 <1-100>` (`BOTTOM_LIGHT_SKUS`, frames from the #211 table, whose author found RGB bytes or an out-of-range temperature black the lamp out); on/off is `bottomLightToggle`, and it replaces the Bottom light switch.
+
+Segments: the 8 segments are the side light. Its color and brightness go as ptReal frames from the #211 table (`PTREAL_BATCH_SEGMENT_SKUS`), hardware-verified: `33 05 2c 02 01 <R> <G> <B> 00 00 <mask>` and `33 05 2c 02 02 <1-100> <mask>`, 2-byte mask, bit i = segment i, several frames per message. The `33 05 15` frames do nothing on it. Changes made within 0.1 s share one message, over LAN when healthy, else AWS IoT; if neither can carry it, the cloud API is used.
 
 Rejected or unconfirmed commands (2026-05 → 2026-11, `recent_commands`):
 
@@ -1595,6 +1672,12 @@ State readback: `brightness`=100, `colorRgb`=0, `colorTemperatureK`=3700, `onlin
 
 Account (BFF) list: yes (census row only; the capture has no key dump for it).
 
+## H61E5
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top); `lastDeviceData` keys: `online`.
+
 ## H61F2
 
 Developer API type `devices.types.light`; seen in #159.
@@ -1619,9 +1702,25 @@ Account (BFF) list: yes — `deviceSettings` carries `address`, `bleName`, `devi
 
 AWS IoT push `state` keys: `brightness`, `color`, `colorTemInKelvin`, `mode`, `onOff`, `result`, `sta`.
 
+## H61F5
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top); `lastDeviceData` keys: `online`.
+
+## H6603
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `dspVersionSoft`, `segmentCount`; `lastDeviceData` keys: `online`.
+
 ## H6604
 
-Developer API type `devices.types.light`; LAN API reachable in at least one capture; seen in #57, #131.
+Developer API type `devices.types.light`; LAN API reachable in at least one capture; seen in #48, #57, #131.
+
+Direct BLE (field-tested on one H6604 behind an ESPHome Bluetooth proxy): advertises as `Govee_H6604_XXXX` with a constant advertisement, uses the v1 `aes_rc4_psk` encrypted transport (no `2b12` version characteristic), and acknowledges colour and video-mode frames. Paired to Matter, the box is absent from the Developer API device list but still accepts the same BLE commands.
+
+HDMI signal readback (opt-in `enable_h6604_hdmi_signal`, firmware 1.01.02, one Matter-paired unit through an ESPHome proxy, HDMI 1): the encrypted read `aa a9 03` answers `aa a9 03 02 01 80` while the selected input has a picture and `aa a9 03 02 01 00` while it has none; the box also notifies `ee 30 03 02 01 80/00` on change while a link is open. Identified from an iOS Govee app Bluetooth capture (the app shows "HDMI-1 port is not connected to the playback source" on `00`) and confirmed with direct reads with the source asleep and awake. Power (`aa 01`) and mode (`aa 05`) stay on/video either way.
 
 Capabilities:
 
@@ -1642,6 +1741,18 @@ Capabilities:
 State readback: `brightness`=100, `colorRgb`=16711680, `colorTemperatureK`=0, `hdmiSource`=1, `online`=true, `powerSwitch`=1; returns `""` for `diyScene`, `dreamViewToggle`, `gradientToggle`, `lightScene`, `musicMode`, `segmentedBrightness`, `segmentedColorRgb`, `snapshot`.
 
 Account (BFF) list: yes — `deviceSettings` carries `address`, `bleName`, `deviceName`, `ic`, `matterId`, `pactCode`, `pactType`, `supportEnc`, `topic`, `versionHard`, `versionSoft`, `wifiFuncList`, `wifiSoftVersion`; `lastDeviceData` keys: `online`. Newer captures add `dspVersionSoft`.
+
+## H6630
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top); `lastDeviceData` keys: `online`.
+
+## H6631
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top); `lastDeviceData` keys: `online`.
 
 ## H66A0
 
@@ -1740,6 +1851,18 @@ State readback: `brightness`=100, `colorRgb`=0, `colorTemperatureK`=2000, `onlin
 
 Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top); `lastDeviceData` keys: `online`.
 
+## H6841
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top); `lastDeviceData` keys: `online`.
+
+## H6850
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top); `lastDeviceData` keys: `online`.
+
 ## H6871
 
 Developer API type `devices.types.light`; seen in #306.
@@ -1814,6 +1937,12 @@ AWS IoT push `state` keys: `brightness`, `color`, `colorTemInKelvin`, `mode`, `o
 
 Segments (integration's resolution): api 30, size.max 30, no override → 30.
 
+## H7033
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `deviceNameInputLimit`, `goodsType`, `segmentCount`, `wifiPasswordInputLimit`, `wifiSsidInputLimit`; `lastDeviceData` keys: `online`.
+
 ## H7037
 
 Developer API type `devices.types.light`; seen in #85.
@@ -1879,6 +2008,18 @@ Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (s
 AWS IoT push `state` keys: `result`; `op.command` frame headers: `3305`, `a358`.
 
 Segments (integration's resolution): api 15, size.max 15, no override → 15.
+
+## H7050
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `spec`; `lastDeviceData` keys: `online`.
+
+## H7051
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `spec`; `lastDeviceData` keys: `online`.
 
 ## H7057
 
@@ -2029,6 +2170,18 @@ Account (BFF) list: yes — `deviceSettings` carries `address`, `bleName`, `devi
 
 AWS IoT push `state` keys: `brightness`, `result`.
 
+## H707A
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `sceneSeg`, `segmentCount`; `lastDeviceData` keys: `online`.
+
+## H707B
+
+Developer API presence unknown (seen only in the account list; the capture is a single-device download); seen in #298.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `sceneSeg`, `segmentCount`; `lastDeviceData` keys: `online`.
+
 ## H707C
 
 Developer API type `devices.types.light`; seen in #60, #198.
@@ -2080,6 +2233,31 @@ AWS IoT push `state` keys: `brightness`, `color`, `colorTemInKelvin`, `mode`, `o
 Segments (integration's resolution): api 4, size.max 4, no override → 4.
 
 LAN status keys: `devStatus:brightness`, `devStatus:color`, `devStatus:colorTemInKelvin`, `devStatus:onOff`, `status:brightness`, `status:onOff`, `status:pt`.
+
+## H7087
+
+Developer API type `devices.types.light`; seen in #298.
+
+Capabilities:
+
+- `color_setting/colorRgb` — range 0–16777215
+- `color_setting/colorTemperatureK` — range 2700–6500
+- `dynamic_scene/diyScene`
+- `dynamic_scene/lightScene`
+- `dynamic_scene/snapshot`
+- `music_setting/musicMode` — field musicMode options Hopping=0, Colorful=1, Waves=2, Piano Keys=3, Rolling=4, Luminous=5, Shiny=6; field sensitivity range 0–100; field autoColor options on=1, off=0; field rgb range 0–16777215
+- `on_off/powerSwitch` — options on=1, off=0
+- `range/brightness` — range 1–100; unit.percent
+- `segment_color_setting/segmentedBrightness` — field segment size 1–3 elementRange 0–2; field brightness range 0–100
+- `segment_color_setting/segmentedColorRgb` — field segment size 1–3 elementRange 0–2; field rgb range 0–16777215
+- `toggle/dreamViewToggle` — options on=1, off=0
+- `toggle/gradientToggle` — options on=1, off=0
+
+State readback: `brightness`=50, `colorRgb`=0, `colorTemperatureK`=3649, `online`=true, `powerSwitch`=0; returns `""` for `diyScene`, `dreamViewToggle`, `gradientToggle`, `lightScene`, `musicMode`, `segmentedBrightness`, `segmentedColorRgb`, `snapshot`.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `spec`; `lastDeviceData` keys: `online`.
+
+Segments (integration's resolution): api 3, size.max 3, no override → 3.
 
 ## H7093
 
@@ -2485,6 +2663,12 @@ Capabilities:
 - `work_mode/workMode` — field workMode options M1=2, M2=3, M3=4, M4=5; field modeValue options M1=None, M2=None, M3=None, M4=None
 
 Account (BFF) list: not seen (captures without account login, or not listed).
+
+## H8022
+
+Not returned by the Developer API; LAN API reachable in at least one capture (answers discovery, no status reply); seen in #351.
+
+Account (BFF) list: yes — `deviceSettings` carries the common Wi-Fi key set (see the note at the top) plus `discriminator`, `manualCode`; `lastDeviceData` keys: `online`.
 
 ## H8057
 

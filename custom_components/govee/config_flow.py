@@ -51,7 +51,10 @@ from .api.client import validate_api_key
 from .kettle.labels import slot_keys, validate_slot_labels
 from .models import GoveeDevice
 from .registry import get_registry_device
+from .ble_advertisement import parse_ble_only_devices
 from .const import (
+    CONF_BLE_ONLY_DEVICES,
+    DEFAULT_BLE_ONLY_DEVICES,
     CONF_API_KEY,
     CONF_API_TEMPERATURE_UNIT,
     CONF_EMAIL,
@@ -64,6 +67,7 @@ from .const import (
     CONF_ENABLE_LAN_RAW_WRITE,
     CONF_ENABLE_MQTT_CONTROL,
     CONF_ENABLE_H6104_BLE,
+    CONF_ENABLE_H6604_HDMI_SIGNAL,
     CONF_ENABLE_SCENES,
     CONF_ENABLE_ZONE_LIGHTS,
     CONF_KETTLE_SLOT_LABELS,
@@ -90,6 +94,7 @@ from .const import (
     DEFAULT_ENABLE_LAN_RAW_WRITE,
     DEFAULT_ENABLE_MQTT_CONTROL,
     DEFAULT_ENABLE_H6104_BLE,
+    DEFAULT_ENABLE_H6604_HDMI_SIGNAL,
     DEFAULT_ENABLE_SCENES,
     DEFAULT_ENABLE_ZONE_LIGHTS,
     DEFAULT_EXPOSE_TRANSPORT_ENTITIES,
@@ -903,6 +908,11 @@ class GoveeOptionsFlow(OptionsFlow):
             # local-control app owns :4002). It isn't an address list, so skip target validation.
             if not (isinstance(raw_lan_targets, str) and raw_lan_targets.strip().lower() == "off"):
                 self._validate_lan_targets(raw_lan_targets, errors)
+            try:
+                parse_ble_only_devices(user_input.get(CONF_BLE_ONLY_DEVICES, ""))
+            except ValueError as err:
+                _LOGGER.debug("Invalid Bluetooth-only devices entered: %s", err)
+                errors[CONF_BLE_ONLY_DEVICES] = "invalid_ble_only_devices"
 
             if not errors:
                 # Save global options and proceed to device selection if needed.
@@ -1039,6 +1049,10 @@ class GoveeOptionsFlow(OptionsFlow):
                         default=source.get(CONF_ENABLE_H6104_BLE, DEFAULT_ENABLE_H6104_BLE),
                     ): bool,
                     vol.Optional(
+                        CONF_ENABLE_H6604_HDMI_SIGNAL,
+                        default=source.get(CONF_ENABLE_H6604_HDMI_SIGNAL, DEFAULT_ENABLE_H6604_HDMI_SIGNAL),
+                    ): bool,
+                    vol.Optional(
                         CONF_API_TEMPERATURE_UNIT,
                         default=source.get(CONF_API_TEMPERATURE_UNIT, DEFAULT_API_TEMPERATURE_UNIT),
                     ): SelectSelector(
@@ -1051,6 +1065,10 @@ class GoveeOptionsFlow(OptionsFlow):
                     vol.Optional(
                         CONF_LAN_TARGETS,
                         default=source.get(CONF_LAN_TARGETS, DEFAULT_LAN_TARGETS),
+                    ): str,
+                    vol.Optional(
+                        CONF_BLE_ONLY_DEVICES,
+                        default=source.get(CONF_BLE_ONLY_DEVICES, DEFAULT_BLE_ONLY_DEVICES),
                     ): str,
                 }
             ),

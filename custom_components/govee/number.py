@@ -15,19 +15,23 @@ from homeassistant.components.number import (
     NumberMode,
     RestoreNumber,
 )
-from homeassistant.const import EntityCategory, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util.unit_conversion import TemperatureConverter
 
+from .kettle.entities import kettle_numbers
 from .api.probe_thermometer import probes_for_sku
 from .const import (
+    BUBBLE_LIGHT_SEGMENT_INDEX,
     CONF_ENABLE_H6104_BLE,
     DEFAULT_ENABLE_H6104_BLE,
+    SUFFIX_BUBBLE_FLOW,
     SUFFIX_HEATER_TEMPERATURE,
     SUFFIX_MUSIC_SENSITIVITY,
     SUFFIX_RIPPLE_FLOW,
+    SUFFIX_SOUND_VOLUME,
 )
 from .coordinator import GoveeConfigEntry, GoveeCoordinator
 from .entity import GoveeEntity
@@ -96,6 +100,15 @@ async def async_setup_entry(
             entities.append(GoveeRippleFlowNumber(coordinator, device))
             _LOGGER.debug("Created ripple flow number entity for %s", device.name)
 
+        # Bubble flow rate (H1811, #326): needs the account's AWS IoT channel,
+        # like the lights, which discovery marks by adding segment support.
+        if device.sku.upper() in BUBBLE_LIGHT_SEGMENT_INDEX and device.supports_segments:
+            entities.append(GoveeBubbleFlowNumber(coordinator, device))
+        # Speaker volume (H6093): app-only, set over ptReal, read from aa 34.
+        if device.supports_sound_volume:
+            entities.append(GoveeSoundVolumeNumber(coordinator, device))
+            _LOGGER.debug("Created sound volume number entity for %s", device.name)
+
         # Heater temperature control
         if device.is_heater:
             temp_range = device.get_temperature_range()
@@ -114,6 +127,8 @@ async def async_setup_entry(
 
     entities.extend(async_zone_number_entities(coordinator, entry))
     entities.extend(async_diy_number_entities(coordinator, entry))
+    # H717A kettles: keep-warm duration and preset temperatures.
+    entities.extend(kettle_numbers(coordinator))
 
     async_add_entities(entities)
     _LOGGER.debug("Set up %d Govee number entities", len(entities))
@@ -449,4 +464,81 @@ class GoveeRippleFlowNumber(GoveeEntity, RestoreNumber):
         if not await self.coordinator.async_set_ripple_flow(self._device_id, speed):
             raise self._command_failed()
         self._attr_native_value = float(speed)
+        self.async_write_ha_state()
+
+
+class GoveeBubbleFlowNumber(GoveeEntity, NumberEntity):
+    """Bubble flow rate of the H1811 projector (#326).
+
+    Shows the rate the projector reports. Setting it uploads the lights too,
+    which also ends a running scene.
+    """
+
+    _attr_translation_key = "govee_bubble_flow"
+    _attr_mode = NumberMode.SLIDER
+    _attr_native_min_value = 0.0
+    _attr_native_max_value = 100.0
+    _attr_native_step = 1.0
+
+    def __init__(self, coordinator: GoveeCoordinator, device: GoveeDevice) -> None:
+        """Initialize the bubble flow number entity."""
+        super().__init__(coordinator, device)
+        self._attr_unique_id = f"{device.device_id}{SUFFIX_BUBBLE_FLOW}"
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the rate last reported or set, or None while unknown."""
+        state = self.device_state
+        if state is None or state.bubble_flow is None:
+            return None
+        return float(state.bubble_flow)
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Send the new flow rate; raise if it could not be sent."""
+        if not await self.coordinator.async_set_bubble_flow(self._device_id, round(value)):
+            raise self._command_failed()
+
+
+class GoveeSoundVolumeNumber(GoveeEntity, RestoreNumber):
+    """Speaker volume of a sound projector such as the H6093 (1-100 %).
+
+    The Platform API has no capability for it; the coordinator sends the
+    app's ptReal frame. The device reports the value in its ``aa 34`` push
+    frame; until one arrives the last value set or restored is shown.
+    """
+
+    _attr_translation_key = "govee_sound_volume"
+    _attr_mode = NumberMode.SLIDER
+    _attr_native_min_value = 1.0
+    _attr_native_max_value = 100.0
+    _attr_native_step = 1.0
+    _attr_native_unit_of_measurement = PERCENTAGE
+
+    def __init__(self, coordinator: GoveeCoordinator, device: GoveeDevice) -> None:
+        """Initialize the sound volume number entity."""
+        super().__init__(coordinator, device)
+        self._attr_unique_id = f"{device.device_id}{SUFFIX_SOUND_VOLUME}"
+        self._attr_native_value: float | None = None
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the device-reported volume, else the last one set or restored."""
+        state = self.device_state
+        if state is not None and state.sound_volume is not None:
+            return float(state.sound_volume)
+        return self._attr_native_value
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last volume."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_number_data()
+        if last is not None and last.native_value is not None and math.isfinite(last.native_value):
+            self._attr_native_value = min(max(float(last.native_value), 1.0), 100.0)
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Send the new volume; raise if it could not be sent."""
+        volume = round(value)
+        if not await self.coordinator.async_set_sound_volume(self._device_id, volume):
+            raise self._command_failed()
+        self._attr_native_value = float(volume)
         self.async_write_ha_state()

@@ -20,6 +20,7 @@ CONF_EXPOSE_TRANSPORT_ENTITIES: Final = "expose_transport_entities"
 CONF_ENABLE_MQTT_CONTROL: Final = "enable_mqtt_control"
 # H6104 advertises BLE, but its light command protocol is not hardware-verified.
 CONF_ENABLE_H6104_BLE: Final = "enable_h6104_ble"
+CONF_ENABLE_H6604_HDMI_SIGNAL: Final = "enable_h6604_hdmi_signal"
 # Confirm light commands against the device's AWS IoT report and resend a
 # dropped one once (command_confirm.py, #245).
 CONF_CONFIRM_COMMANDS: Final = "confirm_commands"
@@ -57,6 +58,9 @@ CONF_MQTT_STATUS_INTERVAL: Final = "mqtt_status_interval"
 # writes but never answers a scan or devStatus read — issue #164). See
 # ``api.lan.parse_lan_device_overrides``.
 CONF_LAN_TARGETS: Final = "lan_targets"
+# Comma-separated device IDs / BLE MACs of devices to control over Bluetooth only,
+# for devices the Govee Developer API does not list (e.g. an H6604 paired to Matter).
+CONF_BLE_ONLY_DEVICES: Final = "ble_only_devices"
 
 # Treat a cloud (MQTT) push as a content-free "device X changed" signal and
 # answer it with a LAN devStatus read, which stays authoritative for the fields
@@ -161,6 +165,14 @@ CONF_API_TEMPERATURE_UNIT: Final = "api_temperature_unit"
 # coordinator synthesises the capability and sends colour over AWS IoT.
 MQTT_COLOR_SKUS: Final = frozenset({"H7073"})
 
+# SKUs whose Platform API listing omits colorTemperatureK although the device has
+# white temperature (H80A1: only colorRgb is listed, yet ``colorwc`` with
+# ``colorTemInKelvin`` over LAN is applied and read back). The value is the
+# (min, max) Kelvin the device reports: requests outside it read back as the
+# nearest bound. The coordinator synthesises the capability and sends colour
+# temperature over LAN, falling back to AWS IoT.
+LOCAL_COLOR_TEMP_SKUS: Final[dict[str, tuple[int, int]]] = {"H80A1": (2700, 6500)}
+
 # SKUs whose power-off must not go over LAN up to and including the given
 # firmware (#308, H60A6: 1.00.48 reboots on LAN ``turn`` value 0 and comes back
 # on; 1.00.49 turns off normally, confirmed by two owners). The version is the
@@ -168,11 +180,25 @@ MQTT_COLOR_SKUS: Final = frozenset({"H7073"})
 # the exclusion. Power-on and every other LAN command still go over LAN.
 LAN_POWER_OFF_EXCLUDED_SKUS: Final[dict[str, str]] = {"H60A6": "1.00.48"}
 
+# SKUs whose raw ptReal frames (``govee.send_raw_ptreal``) the device ignores
+# over LAN but applies over AWS IoT (#346, H60A6 firmware 1.00.49: the UDP send
+# succeeds and the colour never changes; the same frames work with LAN off).
+LAN_PTREAL_EXCLUDED_SKUS: Final = frozenset({"H60A6"})
+
 # SKUs whose reported brightness (REST poll and AWS IoT push) is on a raw
 # (low, high) scale instead of the 1-100 the API advertises: the H6054 reports
 # 20-254 (set 50 -> reported 136, set 100 -> 254), so the coordinator maps the
 # report back onto the device range (issue #307).
 BRIGHTNESS_REPORT_SCALE_SKUS: Final[dict[str, tuple[int, int]]] = {"H6054": (20, 254)}
+
+# SKUs that advertise over BLE from the address one above the MAC in their
+# cloud ID: an H6008 with cloud ID ...:81:0C advertises as ...:81:0D. Confirmed
+# on two H6008 bulbs.
+BLE_ADDRESS_PLUS_ONE_SKUS: Final = frozenset({"H6008"})
+
+# SKUs that take a BLE colour only in mode 0x0D. The H6008 answers the usual
+# single-zone frame (mode 0x02) with an error and keeps its colour.
+BLE_LEGACY_COLOR_SKUS: Final = frozenset({"H6008"})
 
 FAHRENHEIT_REPORTING_SKUS: Final = frozenset(
     {
@@ -284,7 +310,14 @@ SKU_SEGMENT_OVERRIDES: Final = {
 # right: the account's BFF ``deviceSettings.segmentCount`` is authoritative and
 # ranks above SKU_SEGMENT_OVERRIDES (``GoveeDevice.bff_segment_count``).
 # H3A53: count follows the install length (9 -> 11), read from BFF deviceSettings (issue #301).
-BFF_SEGMENT_COUNT_SKUS: Final = frozenset({"H3A53"})
+# H706A / H706C Permanent Outdoor Lights Pro: the API advertises 15 for every
+# length, the account and the status frames say 12 (100 ft) and 21 (200 ft) (#368).
+BFF_SEGMENT_COUNT_SKUS: Final = frozenset({"H3A53", "H706A", "H706C"})
+
+# Lowest account segment count the orphan cleanup acts on. A count below it is
+# more likely a placeholder than a real install, and acting on it would delete
+# live segment entities (#368).
+BFF_SEGMENT_COUNT_CLEANUP_FLOOR: Final = 2
 
 # SKUs whose RGBIC ring segments are addressable past the Platform API's
 # advertised count via masked ptReal frames (``build_segment_color_ptreal`` /
@@ -300,6 +333,45 @@ BFF_SEGMENT_COUNT_SKUS: Final = frozenset({"H3A53"})
 # H7038 (#310): 30 bulbs; the reporter verified on hardware that a 4-byte mask
 # (``FF 7F 00 00`` / ``00 80 FF 00`` / ``00 00 00 3F``) reaches bulbs 1-30.
 PTREAL_SEGMENT_SKUS: Final = frozenset({"H1232", "H1252", "H1A42", "H7038"})
+
+# SKUs whose lights the app sets one by one but the Platform API lists no
+# segment capability for (a direct ``segmentedColorRgb`` call answers "devices
+# not support this instance"). SKU -> light count. With IoT credentials the
+# segment capabilities are synthesised, and colour and brightness go ONLY over
+# AWS IoT ptReal, with no REST fallback. Every write uploads all the lights
+# and the bubble flow rate together (api/projector.py).
+# H1811 projector (#326): indices 0-4 are the ambient lights and 5 the bubble
+# light. The masked ``33 05 15`` and ``33 05 0b`` frames do nothing on it.
+PTREAL_ONLY_SEGMENT_SKUS: Final = {"H1811": 6}
+# The index in those fixtures that is the bubble light rather than a segment.
+BUBBLE_LIGHT_SEGMENT_INDEX: Final = {"H1811": 5}
+# Bubble direction select options -> the upload's direction byte (the app calls
+# rising counterclockwise and sinking clockwise). Firmware 1.00.07 added it.
+BUBBLE_DIRECTIONS: Final = {"rising": 1, "sinking": 0}
+# The bubble light has a separate white emitter that only exactly 255, 255, 255
+# lights: 254 on any channel switches to mixed RGB (verified on hardware, #326).
+# HA's colour picker produces near-whites (255, 254, 250), so a bubble light
+# colour with every channel at or above this is sent as pure white.
+BUBBLE_LIGHT_WHITE_MIN_CHANNEL: Final = 250
+
+# SKUs whose segment colour AND brightness go as masked ptReal frames, with
+# every change made within SEGMENT_BATCH_SECONDS of each other sent in one
+# message (one frame per distinct value), over LAN when healthy, else AWS IoT.
+# The cloud API takes one call per command, so a scene across all segments took
+# seconds and could hit the rate limit. Falls back to REST when neither can
+# carry it. SKU -> frame format (SEGMENT_FRAMES_*); bit i = segment index i.
+SEGMENT_FRAMES_MASKED: Final = "masked"  # 33 05 15 01|02 ... <mask>
+SEGMENT_FRAMES_SIDE_LIGHT: Final = "side_light"  # 33 05 2c 02 01|02 ... <mask>
+PTREAL_BATCH_SEGMENT_SKUS: Final = {
+    # H6088 wall sconces: masked colour frames (single and two in one message)
+    # and the brightness frame verified on hardware; batches confirmed over AWS IoT.
+    "H6088": SEGMENT_FRAMES_MASKED,
+    # H60B0 floor lamp: its 8 segments are the side light. The #211 frame table's
+    # side-light frames verified on hardware (single, two in one message,
+    # brightness, segment 8 by bit 7), sent while its LAN was healthy; the
+    # 33 05 15 frames do nothing on it.
+    "H60B0": SEGMENT_FRAMES_SIDE_LIGHT,
+}
 
 # SKUs whose 17th internal segment is a separate main panel, not a ring
 # segment, addressed by this bit in the same little-endian ptReal
@@ -330,10 +402,55 @@ LIGHT_ZONE_FRAME_SKUS: Final = PTREAL_LIGHT_ZONE_SKUS | frozenset({"H60A6"})
 # nothing back. The frame is from the table posted on #211; verified on an
 # H60B0 over LAN (2026-11: 10 slowed the ripple, 0 stopped it).
 RIPPLE_FLOW_SKUS: Final = frozenset({"H60B0"})
+# SKUs whose ripple light (the main bulb projecting the ripple) takes its own
+# colour, colour temperature and brightness over ptReal: ``33 05 2c 01 01 R G B
+# <Kelvin, 00 00 for a colour>`` and ``33 05 2c 01 02 <1-100>``. The Platform
+# API's colorRgb changes the whole lamp. Frames from the #211 table (verified
+# over LAN by their author); the side-light frames of the same table were
+# confirmed on another H60B0 (2026-12).
+RIPPLE_LIGHT_SKUS: Final = frozenset({"H60B0"})
+# SKUs whose bottom (down) light takes its own colour temperature and
+# brightness over ptReal: ``33 05 2c 03 01 <Kelvin>`` and ``33 05 2c 03 02
+# <1-100>``. It is white only: per the #211 table's author, RGB bytes or a
+# temperature outside 2700-6500 K black the lamp out until a valid one is sent.
+BOTTOM_LIGHT_SKUS: Final = frozenset({"H60B0"})
+# SKUs whose side light (the segmented ring) takes colour, colour temperature
+# and brightness for all its segments at once over ptReal, with the segment
+# frames of PTREAL_BATCH_SEGMENT_SKUS and every segment in the mask.
+SIDE_LIGHT_SKUS: Final = frozenset({"H60B0"})
+
+# SKUs whose speaker volume the app sets with ``33 32 <1-100>`` over ptReal and
+# that report it in byte 6 of the ``aa 34`` push frame; the Platform API has
+# no capability for it. Verified on an H6093 over AWS IoT (#366, 2026-12). The
+# same models start and stop the sound with ``33 31`` (#378).
+SOUND_VOLUME_SKUS: Final = frozenset({"H6093"})
+
+# SKUs whose left and right sides the app switches with ``33 33 <val>`` over
+# ptReal (#355, Glide Lively wall lights): low nibble = left, high nibble =
+# right, so 0x11 is both on (the light's normal state), 0x01 left only, 0x10
+# right only. Verified on an H610A over LAN ptReal. The status read ``aa 33``
+# gets no reply, so the side switches are optimistic, restored, and default
+# to on. The app swaps left and right when the light-position setting
+# (``33 31``) is non-zero; HA does not read that setting, so the sides here
+# are as seen with the default position.
+SIDE_SWITCH_SKUS: Final = frozenset({"H610A"})
+# ``GoveeDeviceState.toggles`` keys holding each side's last sent value: one
+# shared place, so switching one side resends the other's current value.
+TOGGLE_LEFT_SIDE: Final = "leftSideSwitch"
+TOGGLE_RIGHT_SIDE: Final = "rightSideSwitch"
 # SKUs whose DreamView switch follows the light's own ``aa 05 <mode>`` report
 # (issue #213: the H66A0 kept HA's optimistic ON while the app ran another
 # mode). Add a model only once a capture confirms its report.
 DREAMVIEW_STATE_FROM_FRAMES_SKUS: Final = frozenset({"H66A0", "H6099"})
+
+# Lights whose ``aa 05`` mode report in the AWS IoT push sets their scene / DIY
+# state (#337, PR #365): a scene or DIY started in the Govee app then shows in
+# Home Assistant. Only models with captured frames: H16B0 and H6022 (PR #365),
+# H1AB1 (PR #332), H60A1 and H1A43 (#337), the H6093 (#377; it reports code 100,
+# which its library does not list, for a scene started through the Developer API,
+# so the scene chosen in Home Assistant stays), and the H66A0, whose aa 05 frames
+# already drive its DreamView state.
+SCENE_STATE_FROM_FRAMES_SKUS: Final = frozenset({"H16B0", "H6022", "H1AB1", "H60A1", "H1A43", "H6093", "H66A0"})
 
 # Colour-temperature range of those zones, the fixture's whole-device
 # colorTemperatureK range. The frame builder clamps to it.
@@ -378,6 +495,7 @@ DEFAULT_SEGMENT_MODE: Final = "individual"  # "disabled", "grouped", "individual
 DEFAULT_EXPOSE_TRANSPORT_ENTITIES: Final = False
 DEFAULT_ENABLE_MQTT_CONTROL: Final = False
 DEFAULT_ENABLE_H6104_BLE: Final = False
+DEFAULT_ENABLE_H6604_HDMI_SIGNAL: Final = False
 DEFAULT_CONFIRM_COMMANDS: Final = False
 DEFAULT_API_TEMPERATURE_UNIT: Final = "auto"
 DEFAULT_LAN_TARGETS: Final = ""
@@ -385,6 +503,15 @@ DEFAULT_ENABLE_LAN_NUDGE: Final = True
 DEFAULT_ENABLE_LAN_RAW_WRITE: Final = False
 DEFAULT_ENABLE_BLE_RAW_WRITE: Final = False
 DEFAULT_ENABLE_ZONE_LIGHTS: Final = False
+DEFAULT_BLE_ONLY_DEVICES: Final = ""
+# The SKU a Bluetooth-only device is added as: its BLE control needs nothing from the cloud.
+BLE_ONLY_SKU: Final = "H6604"
+# Only colour and video mode have been verified on hardware; not power/brightness.
+BLE_COLOR_VIDEO_ONLY_SKUS: Final = frozenset({"H6604"})
+# SKUs whose BLE advertisement never changes. Home Assistant only calls back when
+# advertisement data changes, so for these, scanner presence (not callback age)
+# decides whether BLE is still reachable.
+BLE_STATIC_ADVERT_SKUS: Final = frozenset({"H6008", "H6604"})
 DEFAULT_WATER_DETECTOR_POLL_INTERVAL: Final = 120  # seconds (2 minutes)
 # Probe thermometers are pull devices, so this interval is the entire
 # update rate while cooking. 30 s keeps a roast legible without hammering
@@ -585,10 +712,20 @@ DEVICE_REDISCOVERY_INTERVAL: Final = 300
 # Wall-clock window (seconds) for one shared solicited read-batch collection.
 # Bounds how long async_read_batch waits to gather devStatus replies.
 LAN_READ_WINDOW: Final = 1.0
+# Window (seconds) for the one retry of the devices that missed the first read
+# in a poll. Wi-Fi power saving delays some replies past LAN_READ_WINDOW (#361).
+LAN_READ_RETRY_WINDOW: Final = 2.0
 # Timeout (seconds) for the verify-by-read confirm after a LAN write. A reply
 # within this window confirms the write; otherwise the command falls through
 # to MQTT/REST so a device is never stranded.
 LAN_WRITE_CONFIRM_TIMEOUT: Final = 0.5
+# Pause (seconds) before the one re-read that follows a confirm read which
+# answered with a different value (#347). Some controllers (H61E6 COB strips)
+# keep reporting the pre-command power state for a moment after the write, so
+# a single early readback counted a miss on every toggle and tripped write
+# suppression. A reply that still mismatches (or a silent re-read) counts the
+# miss as before.
+LAN_WRITE_CONFIRM_RETRY_DELAY: Final = 0.5
 # How often (seconds) to re-run the LAN discovery scan and re-correlate scan
 # MACs to device_ids. Re-promotes demoted devices and picks up new ones / IP
 # reassignments. Mirrors DEVICE_REDISCOVERY_INTERVAL throttling.
@@ -620,8 +757,15 @@ LAN_WRITE_SUPPRESS_THRESHOLD: Final = 3
 LAN_WRITE_SUPPRESS_SECONDS: Final = 300
 # Age (seconds) past which a device's last successful LAN exchange is treated as
 # stale, marking its 'lan' transport health unavailable. Set just above the 60s
-# default poll so a single missed poll is tolerated.
+# default poll so a single missed poll is tolerated. This is the floor: the
+# coordinator scales the threshold with the current poll interval (see
+# LAN_STALE_POLL_FACTOR), since budget pacing, the idle cadence and rate-limit
+# back-off all stretch the poll past 60s.
 LAN_STALE_SECONDS: Final = 90
+# LAN reads happen once per coordinator poll, so staleness is judged in polls:
+# a device is stale once its last read is older than this many current poll
+# intervals (1.5 tolerates one missed read, as 90s does at the 60s default).
+LAN_STALE_POLL_FACTOR: Final = 1.5
 # Time-to-live (seconds) for a scan MAC↔IP correlation. A devStatus read is only
 # applied for an IP whose correlation is fresher than this, guarding against
 # DHCP IP reassignment mis-routing a read to the wrong device. Kept at or above
@@ -670,21 +814,23 @@ PTREAL_DREAMVIEW_SKUS: Final = frozenset({"H66A0", "H6099"})
 # hardware beyond the reporter's diagnostics.
 DREAMVIEW_OFF_VIA_COLOUR_SKUS: Final = frozenset({"H605B"})
 
-# Fixtures whose named light toggles fall into groups the lamp never lights
-# together: switching on a part in one group turns every part of the other
-# groups off on the device itself. Govee returns "" for these toggles on poll,
-# so without this table the other switches would stay "on" in Home Assistant.
-# Each SKU maps a mode key (the "Light mode" select option, translated under
-# ``entity.select.govee_light_mode.state``) to the toggles that mode lights.
-# A toggle in no group (the H60B0's side light) is left alone either way.
-# The H60B0 floor lamp lights its bottom light or its ripple light, never both,
-# and the side light alongside either one (an owner's report, checked on the
-# lamp, 2026-11).
-EXCLUSIVE_LIGHT_TOGGLE_MODES: Final[dict[str, dict[str, tuple[str, ...]]]] = {
-    "H60B0": {
-        "bottom": ("bottomLightToggle",),
-        "ripple": ("rippleLightToggle",),
-    },
+# Fixtures that light at most a few of their named parts at once and switch one
+# off themselves when another comes on over that limit. The integration mirrors
+# that in the shared toggle state, so the other part's entity does not stay on.
+# SKU -> (limit, {toggle switched on: toggle the fixture switches off}).
+# H60B0 floor lamp (checked on the lamp, 2026-12): any two of ripple, side and
+# bottom. Over the limit, ripple on turns bottom off, bottom on turns ripple
+# off, and side on turns bottom off; the side light is never the one switched
+# off. With side off, ripple and bottom stay on together.
+LIGHT_TOGGLE_LIMITS: Final[dict[str, tuple[int, dict[str, str]]]] = {
+    "H60B0": (
+        2,
+        {
+            "rippleLightToggle": "bottomLightToggle",
+            "bottomLightToggle": "rippleLightToggle",
+            "sideLightToggle": "bottomLightToggle",
+        },
+    ),
 }
 
 # BLE constants
@@ -832,6 +978,13 @@ SUFFIX_MAIN_LIGHT_TOGGLE: Final = "_main_light_toggle"
 SUFFIX_MAIN_PANEL: Final = "_main_panel"
 # H1252 ptReal ring light (#223), the counterpart of SUFFIX_MAIN_PANEL.
 SUFFIX_RING: Final = "_ring"
+# H60B0 ripple light with colour and brightness; replaces the on/off switch (SUFFIX_RIPPLE_LIGHT),
+# which setup removes from the registry.
+SUFFIX_RIPPLE: Final = "_ripple"
+# H60B0 bottom light with colour temperature and brightness; replaces SUFFIX_BOTTOM_LIGHT the same way.
+SUFFIX_BOTTOM: Final = "_bottom"
+# H60B0 side light over all its segments; replaces SUFFIX_SIDE_LIGHT the same way.
+SUFFIX_SIDE: Final = "_side"
 SUFFIX_BACKGROUND_LIGHT: Final = "_background_light"
 SUFFIX_NEBULA_LIGHT: Final = "_nebula_light"
 SUFFIX_RIPPLE_LIGHT: Final = "_ripple_light"
@@ -850,9 +1003,16 @@ SUFFIX_RIGHT_LIGHT: Final = "_right_light"
 SUFFIX_BACK_LIGHT: Final = "_back_light"
 SUFFIX_PILLAR_LIGHT: Final = "_pillar_light"
 SUFFIX_BASE_LIGHT: Final = "_base_light"
+# H610A left/right side switches (#355).
+SUFFIX_LEFT_SIDE: Final = "_left_side"
+SUFFIX_RIGHT_SIDE: Final = "_right_side"
 SUFFIX_MUSIC_MODE: Final = "_music_mode"
 SUFFIX_MUSIC_SENSITIVITY: Final = "_music_sensitivity"
+SUFFIX_BUBBLE_FLOW: Final = "_bubble_flow"
+SUFFIX_BUBBLE_DIRECTION: Final = "_bubble_direction"
 SUFFIX_RIPPLE_FLOW: Final = "_ripple_flow"
+SUFFIX_SOUND_VOLUME: Final = "_sound_volume"
+SUFFIX_SOUND: Final = "_sound"
 SUFFIX_DREAMVIEW: Final = "_dreamview"
 SUFFIX_HEATER_TEMPERATURE: Final = "_heater_temperature"
 SUFFIX_HEATER_FAN_SPEED: Final = "_heater_fan_speed"
@@ -862,6 +1022,7 @@ SUFFIX_HEATER_THERMOSTAT: Final = "_heater_thermostat"
 SUFFIX_PURIFIER_MODE_SELECT: Final = "_purifier_mode_select"
 SUFFIX_PRESET_SCENE_SELECT: Final = "_preset_scene_select"
 SUFFIX_NIGHTLIGHT_SCENE_SELECT: Final = "_nightlight_scene_select"
+# The H60B0 Light mode select, replaced by its section lights; setup removes it.
 SUFFIX_LIGHT_MODE_SELECT: Final = "_light_mode_select"
 SUFFIX_DREAMVIEW_SYNC_MODE_SELECT: Final = "_dreamview_sync_mode"
 # H7175 kettle. The water heater is suffixed so the kettle's existing power
@@ -874,7 +1035,14 @@ SUFFIX_KETTLE_KEEP_WARM_REMAINING: Final = "_kettle_keep_warm_remaining"
 SUFFIX_KETTLE_DIY_SLOT: Final = "_kettle_diy_slot"
 SUFFIX_KETTLE_BREW_MODE: Final = "_kettle_brew_mode"
 SUFFIX_KETTLE_ON_BASE: Final = "_kettle_on_base"
+SUFFIX_KETTLE_NO_WATER: Final = "_kettle_no_water"
+SUFFIX_KETTLE_FAULT: Final = "_kettle_fault"
 SUFFIX_KETTLE_BUTTON: Final = "_kettle_button"
+SUFFIX_KETTLE_SCHEDULED_START: Final = "_kettle_scheduled_start"
+SUFFIX_KETTLE_KEEP_WARM_SWITCH: Final = "_kettle_keep_warm_switch"
+SUFFIX_KETTLE_KEEP_WARM_DURATION: Final = "_kettle_keep_warm_duration"
+SUFFIX_KETTLE_BEEP: Final = "_kettle_beep"
+SUFFIX_KETTLE_PRESET: Final = "_kettle_preset_"
 SUFFIX_ICE_MAKER_SIZE: Final = "_ice_maker_size"
 SUFFIX_ICE_MAKER_MODE: Final = "_ice_maker_mode"
 SUFFIX_ICE_MAKER_PRECOOL: Final = "_ice_maker_precool"

@@ -87,17 +87,18 @@ Govee in Home Assistant has several integrations, and it's easy to pick one that
 
 | Category | Examples | Entities you get |
 |---|---|---|
-| **Lights** (strips, bulbs, bars, TV backlights, sync boxes) | H619x, H61xx, H6058, H6099, H66A0, H6604 | Light (on/off, brightness, RGB, color temp), scene & DIY selectors, music‑mode switch, DreamView switch; sync boxes return to their HDMI/Video source when you clear the scene |
+| **Lights** (strips, bulbs, bars, TV backlights, sync boxes) | H619x, H61xx, H6058, H6099, H66A0, H6604 | Light (on/off, brightness, RGB, color temp), scene & DIY selectors, music‑mode switch, DreamView switch; sync boxes return to their HDMI/Video source when you clear the scene, and the H6604 can report its HDMI signal (opt-in) |
 | **RGBIC lights** | H619C, H6198, H60A6, H1270 | Everything above **plus** per‑segment color control (see [Segments](#rgbic-segment-control)); Ceiling Light Pro (H60A6) adds main‑light and ambient/backlight‑ring switches that show the light's own report with account login (optimistic with an API key only), and the H1270 gets an independently switchable main panel |
-| **Multi‑zone lamps** | H60B0, H60B2, H60B3 | Per‑zone on/off switches (Light Zone 1/2/3); the H60B3 uplighter adds Nebula/Side/Bottom light switches, the H60B0 Ripple/Side/Bottom |
+| **Bubble projector** | H1811 | Whole‑projector light, scene selectors and, with account login, five ambient lights and a **Bubble light** (color and brightness each) plus **Bubble flow** and **Bubble direction** controls (see [H1811 projector](#h1811-bubble-projector)) |
+| **Multi‑zone lamps** | H60B0, H60B2, H60B3 | Per‑zone on/off switches (Light Zone 1/2/3); the H60B3 uplighter adds Nebula/Side/Bottom light switches, the H60B0 Ripple and Side lights (color, color temperature, brightness) and a Bottom light (color temperature, brightness), any two on at once as on the lamp |
 | **Smart plugs / sockets** | H5080, H5083, H5089, H5160, H5161 | Switch; outlet extenders (H5089) expose each outlet separately **plus** an RGB Night Light; three‑outlet strips (H5160/H5161) get per‑outlet switches with account login that follow the strip’s own outlet reports |
 | **Ceiling fan + light combos** | H1310, H1370 | Separate Main Light & Background Light **and** a Fan entity (on/off, speed, reverse, oscillation). Govee's cloud never reports the fan's state, so with account login the integration reads it from the fan's own push frames — the entity follows the remote and the app; without it, state is what HA last sent |
 | **Tower / pedestal fans** | H7101, H7102, H7106, H7107 | Fan (speed, oscillation, preset modes); on the Tower Fan 2 (H7107) oscillation needs account login — see below |
 | **Air purifiers** | H7120–H7127 | Fan / work modes, filter‑life sensor, air‑quality (AQI) sensor, optional nightlight |
-| **Humidifiers & dehumidifiers** | H7140, H7141, H7150, H7151, H7152 | Modes + target‑humidity setpoint; dehumidifiers add a **Water Tank Full** sensor (real‑time event push, API key only) with a paired **Clear Water Alert** button. The pump model (H7152) also gets a **Pump State** problem sensor, a **Mode** (Pump / Water Tank) sensor and live **Temperature** / **Humidity**, decoded from the AWS IoT push — account login required, and they update when the device pushes |
+| **Humidifiers & dehumidifiers** | H7140, H7141, H7150, H7151, H7152 | Modes + target‑humidity setpoint; dehumidifiers add a **Water Tank Full** sensor (real‑time event push, API key only) with a paired **Clear Water Alert** button; with account login the H7150's sensor instead follows the bucket switch in its AWS IoT push and clears itself, so it gets no button. The H7150, H7151 and H7152 get live **Temperature** / **Humidity** (the unit's own sensor) decoded from that push — account login required (they stay unknown with an API key only), and they update when the device pushes. The pump model (H7152) also gets a **Pump State** problem sensor and a **Mode** (Pump / Water Tank) sensor |
 | **Aroma diffusers** | H7161 | Power switch + light/mist scene selector |
 | **Space heaters** | H7130, H7131, H713B, H721C | Power switch, target‑temperature number, auto‑stop switch; temperature unit follows what the device itself reports |
-| **Kettles** | H717A, H7170, H7175 | Power switch and a water‑temperature sensor (unit follows what the kettle declares); see [Kettles](#kettles) |
+| **Kettles** | H717A, H7170, H7175, H7173 | Water heater (target, brew modes, power), Brew mode selector, power switch, water‑temperature and status sensors; H717A keep warm, preset temperatures and beep (unit follows what the kettle declares); see [Kettles](#kettles) |
 | **Thermometers / hygrometers** | H5053, H5075, H5103, H5107, H5109, H5110, H5111, H5112, H5179, H5220, H5301, H5310 | Temperature & humidity sensors, **Battery** (account login) + a "Last Changed" timestamp; gateway‑bridged models (H5301/H5310 via an H5044) nest under the hub; models that report °F without saying so are converted automatically |
 | **Probe (cooking) thermometers** | H5192 | Core and ambient temperature per probe, plus the four alarm limits as editable numbers. These are **pull** devices — they answer a read and otherwise stay silent — so a **Live polling** switch (off by default, to spare the battery) controls whether readings update |
 | **Air‑quality & CO₂ monitors** | H5106, H5140 | CO₂ (ppm), air‑quality (AQI), temperature & humidity sensors |
@@ -174,6 +175,8 @@ After setup, open **Settings** > **Devices & services** > **Govee Cloud Integrat
 | **Send power, brightness, and color over MQTT (faster, experimental)** | `off` | Routes those commands through Govee's MQTT channel instead of the REST API — lower latency, bypasses REST rate limits. Requires account login; falls back to REST automatically. Uses an undocumented channel, so leave off if commands misbehave. |
 | **Confirm light commands and resend dropped ones** | `off` | After a power-off, brightness, colour or colour-temperature command to a light, waits a few seconds for the light's own AWS IoT report and resends the command once over the cloud API if it still shows the old value. See [Confirming light commands](#confirming-light-commands-confirm_commands). |
 | **LAN device addresses / subnets (advanced)** | *(blank)* | Only needed when LAN‑enabled devices sit on a different subnet/VLAN than Home Assistant. Comma‑separated IPs, broadcast addresses, and/or CIDR subnets (/24 or smaller). Leave blank when everything shares HA's network — discovery is automatic. Enter `off` to disable LAN discovery and local control entirely. Pin a device with `device_id=ip` (for example `AA:BB:CC:DD:EE:FF:00:11=10.20.0.51`) when its scan reply cannot cross the VLAN; add a trailing `!` only for firmware that accepts LAN commands but never answers a status read, which turns off the LAN health checks for that device. |
+| **Bluetooth-only devices (advanced)** | *(blank)* | Only for an H6604 AI Sync Box the Govee cloud no longer lists, for example after it was paired to Matter. Enter its Govee device ID (`AA:BB:CC:DD:EE:FF:00:11`) or Bluetooth MAC (`AA:BB:CC:DD:EE:FF`), comma‑separated. It gets a **DreamView** switch that returns it to video sync over Bluetooth, through a connectable adapter or ESPHome Bluetooth proxy in range. The box is never polled over the cloud, and an entry the cloud does list is ignored. |
+| **Report H6604 HDMI signal over Bluetooth** | `off` | Adds an **HDMI signal** sensor to each H6604 AI Sync Box, read over Bluetooth. See [H6604 HDMI signal](#h6604-ai-sync-box-hdmi-signal-sensor). |
 
 RGBIC devices get a second step after submitting, where you choose a **segment mode** for each device individually — see [Segments](#rgbic-segment-control).
 
@@ -188,6 +191,27 @@ Every device also gets two diagnostic timestamps — **Last Update Received** an
 **Local LAN control is automatic.** If a device has Govee's LAN API turned on (Govee Home app → device settings → LAN Control), the integration finds it via a periodic local discovery scan and starts using the LAN for state reads and for **power, brightness, color and color temperature** commands — no option to enable. Every LAN write is **verified by reading the device back**; an unconfirmed write falls through to MQTT/REST instantly, and a device that stops answering is demoted back to cloud transports until it reappears. Devices on another subnet/VLAN can be reached via the **LAN device addresses** option (see above).
 
 This matters beyond speed: Govee's cloud sometimes answers a color command with `success` and never delivers it to the device (the light doesn't change, and nothing reports an error). Sending color locally sidesteps the cloud entirely — see [Colors don't apply](#troubleshooting).
+
+### H6604 AI Sync Box: back to video sync over Bluetooth
+
+The cloud API cannot put an H6604 back into video sync after a colour or scene: a cloud DreamView write doesn't restore it, and re-selecting the HDMI input leaves the scene running (#48). When a connectable Bluetooth adapter or ESPHome Bluetooth proxy can reach the box, the **DreamView** switch and clearing the scene send the box's own video-mode command over Bluetooth instead, and report failure if the box doesn't acknowledge it. The box only needs to be in Bluetooth range; it can be on Govee Wi-Fi or paired to Matter. A Matter-paired box disappears from the cloud device list, so add it under **Bluetooth-only devices** (above).
+
+Only **colour and video sync** are hardware-verified over direct Bluetooth. Power and brightness retain their existing non-BLE transports; their H6604 BLE frames (including the brightness scale) are not enabled. Each successful BLE command reuses the connection and releases it after 120 seconds of inactivity, temporarily occupying a proxy slot and the box's single Bluetooth link.
+
+When Bluetooth is ineligible (for example out of range or in retry backoff), cloud-listed boxes retain the previous REST/AWS IoT DreamView path and HDMI-source scene-clear fallback. Those paths are not proof that video sync was restored. An attempted BLE video write that fails does **not** fall back or clear the scene. Bluetooth-only boxes never fall back to the cloud: before their first connectable advertisement, or while Bluetooth is unavailable, commands raise a translated error. Their availability follows current Bluetooth presence/connection and retry backoff, not the last optimistic online flag.
+
+The H6604-specific video frame also applies to AWS IoT passthrough when direct Bluetooth is not used. That passthrough frame has **not** been hardware-tested; only the direct-BLE colour/video path has.
+
+### H6604 AI Sync Box: HDMI signal sensor
+
+When its HDMI source stops (a PC or console asleep), the box stays powered on and in video mode and goes dark by itself, so power and DreamView keep reporting "on". Turn on **Govee → Configure → Report H6604 HDMI signal over Bluetooth** to add an **HDMI signal** binary sensor to each H6604: on while the selected HDMI input has a picture, off when it doesn't. It is the same flag behind the Govee app's "HDMI port is not connected to the playback source" notice.
+
+- Needs a connectable Bluetooth adapter or ESPHome Bluetooth proxy in range. Works for cloud-listed and Bluetooth-only boxes.
+- Read once per poll (60 s by default). A connection opened only for the read is released straight away, so the Govee app and other proxy users aren't locked out; a connection already open for a command is reused and not extended. While a connection is open the box also announces changes itself, and the sensor updates at once.
+- Unknown until the first reply. A missed read keeps the last value; the sensor goes unavailable when Bluetooth can't reach the box or the last reading is older than three polls (at least five minutes). A missed read never counts as "no signal" and doesn't delay later commands.
+- It reports whether the selected input has a picture, not whether the LEDs are lit (brightness, scenes and colour modes are separate).
+
+Hardware-verified on one H6604 (firmware 1.01.02, paired to Matter, through an ESPHome proxy) with one HDMI input. Other firmware and inputs are untested.
 
 ### Experimental H6104 TV backlight Bluetooth control
 
@@ -248,7 +272,7 @@ For RGBIC strips/bars you can control individual lighting segments. After saving
 - **Both** — the grouped entity alongside the individual ones, so you can paint segments and still switch them together.
 - **Disabled** — no segment entities.
 
-Segment colors aren't reliably returned by the API, so segment entities keep optimistic state and restore it across restarts.
+Segment colors aren't reliably returned by the API, so segment entities keep optimistic state and restore it across restarts. The [H1811 projector](#h1811-bubble-projector) is the exception.
 
 **H8057 fourth segment:** the Platform API advertises brightness indices 0–3 but RGB indices 0–2;
 RGB writes to index 3 are rejected with application-level 400 "Parameter value out of range."
@@ -273,6 +297,18 @@ data:
   rgb_color: [255, 0, 0]
 ```
 
+### H1811 bubble projector
+
+With the Govee account login, the H1811 gets Segments 1–5 (the ambient lights, clockwise from 12 o'clock), a **Bubble light**, a **Bubble flow** number (0–100) and a **Bubble direction** select (Rising or Sinking; the app calls these counterclockwise and clockwise; needs projector firmware 1.00.07, and stays unavailable until the projector reports a direction). Each light has its own color and brightness, and the segment modes above and `govee.set_segment_color` apply to them (the bubble light is index 5). These entities are not created with an API key only, because the developer API has no control for them.
+
+- **Reported state.** The individual lights and Bubble flow show what the projector reports. The grouped "Segments" entity shows what Home Assistant last set.
+- **White.** The bubble light has its own white emitter, used only for exact white. Setting it to a color with red, green and blue all at 250 or higher sends `255, 255, 255`. This applies to the Bubble light, the grouped entity and `govee.set_segment_color`, not to the whole‑projector light.
+- **All lights are sent together.** The projector has no single‑light command, so each change sends all six lights, the flow rate and the direction. After changing the projector in the Govee app or with a Tap-to-Run, wait for its next status report, or run `govee.request_status`, before changing a light, the flow or the direction in Home Assistant; otherwise the older values can come back.
+- **Changing several lights.** Changes that arrive within 0.1 seconds of each other, such as those from a Home Assistant scene or a light group, are sent together. Actions run one after another in a script each send their own update, which is slower; use one `govee.set_segment_color` action, a scene or parallel actions.
+- **Power.** All six lights show as off while the projector is off. Turning one on powers the projector, which also lights the others that still have a color.
+- **Scenes.** Changing a light or the flow rate is expected to end a running scene. If no flow rate has been reported since startup, a light change asks the projector for it first, and sends 50 only if none arrives within about 5 seconds.
+- **Connection.** These controls use AWS IoT only, with no LAN or cloud API fallback. If the projector's current values are unknown, they are requested first; if none arrive, the action fails and can be retried.
+
 ---
 
 ## Scenes, DIY, music & DreamView
@@ -280,7 +316,7 @@ data:
 - **Scenes / DIY scenes** — activated through per‑device select dropdowns (toggle in options); scenes are also offered as **effects** on the light entity, so `light.turn_on` with `effect:` works in automations. The API doesn't reliably report the active scene, so the selection is preserved optimistically and cleared when you switch to another mode (color, color temp, music, etc.).
 - **Music mode** — exposed as a switch on capable lights. Turning it on sends the first mode the device advertises, then remembers the one you last picked from the **Music Mode** select. The available modes are whatever Govee's API lists for the model — app‑only music scenes cannot be selected from HA.
 - **DreamView / video sync** — exposed as a switch on capable backlights. On models whose cloud toggle is rejected (e.g. H605C), the switch engages video mode over the AWS IoT session; turning it off restores your last colour, which is how the device leaves video mode.
-- Use the **`govee.refresh_scenes`** service to re‑pull the scene catalog (optionally for one `device_id`).
+- Use the **`govee.refresh_scenes`** service, or a device's **Refresh scenes** button, to re‑pull its scenes and DIY scenes without a reload (the service takes an optional `device_id`).
 
 ### Tap-to-Run
 
@@ -303,7 +339,7 @@ No multicast relay is needed for a device that answers a unicast scan with a uni
 
 Raw writes (DIY effects, segment and zone paints) to an H60B0 or H80C5 are answered by the lamp over the cloud session. A DIY effect upload waits up to 2.5 seconds for that answer and is sent again over the cloud when none comes. Other raw writes do not wait, so the first one sent to a dead address is lost. After an unanswered raw write, raw writes go over the cloud for five minutes, zone switches use the cloud command, and a scanned device is rescanned. Then one write tries the address again. A write-only pin that misses three times in a row raises a repair that names the device and the pinned address. Power, brightness and color commands to a write-only pin are never checked themselves, so after an unanswered raw write they go over the cloud too, until the device answers at the pinned address again. This check needs account login with **Send power, brightness, and color over MQTT** and **Send segment colours over the local network** both on.
 
-**Command routing.** Each command takes the fastest eligible transport, falling back automatically on errors: **BLE → LAN → MQTT → cloud REST**. LAN carries power, brightness, color and color temperature — exactly the four values a device reports back, which is what makes verify‑by‑read possible. MQTT (opt‑in) carries power, brightness and color. Automatic direct BLE control is deliberately limited to the models confirmed to honour it: the H6199, and the H1270 over the encrypted BLE transport its firmware requires. An experimental H6104 opt-in is also available, as described below. Other models (the H6072 among them) advertise Bluetooth but silently drop writes, so they are never sent BLE commands. Everything else — scenes, segments, music mode, work modes, toggles — always goes over the cloud API, with one exception: Tower Fan 2 (H7107) oscillation goes over the AWS IoT session when account login is configured, because the cloud toggle is a no-op on that fan.
+**Command routing.** Each command takes the fastest eligible transport, falling back automatically on errors: **BLE → LAN → MQTT → cloud REST**. LAN carries power, brightness, color and color temperature — exactly the four values a device reports back, which is what makes verify‑by‑read possible. MQTT (opt‑in) carries power, brightness and color. Automatic direct BLE control is deliberately limited to the models confirmed to honour it: the H6199, the H1270 over the encrypted BLE transport its firmware requires, and the H6604 AI Sync Box over its own encrypted transport (colour and video mode; see below). An experimental H6104 opt-in is also available, as described below. Other models (the H6072 among them) advertise Bluetooth but silently drop writes, so they are never sent BLE commands. Everything else — scenes, segments, music mode, work modes, toggles — always goes over the cloud API, with one exception: Tower Fan 2 (H7107) oscillation goes over the AWS IoT session when account login is configured, because the cloud toggle is a no-op on that fan.
 
 ## DIY effects on multi‑zone lamps (fork)
 
@@ -385,7 +421,7 @@ Some gateway‑bridged sensors are listed by Govee with no reading attached. Whe
 
 **Temperature unit.** Govee reports thermometer values with no unit field, so the integration defaults to an **Auto** mode. Auto first looks for your account's own °C/°F display preference, which Govee exposes per device and which the cloud API mirrors when it returns the reading; where that isn't available it falls back to converting the models known to report Fahrenheit, and trusts everything else. If a reading is still ~1.8× off, set the unit explicitly in ⚙️ Configure — see [Configuration options](#configuration-options).
 
-**Other sensors.** Air‑quality/CO₂ monitors (H5106, H5140) expose CO₂ (ppm), AQI, temperature and humidity from the cloud poll (not MQTT). The H5127 presence sensor reports **occupancy** in real time over MQTT. Dehumidifiers surface a **Water Tank Full** sensor driven by Govee's official event push (API key only — no account login needed); it fires when the tank is full **or** the bucket is pulled out. Govee never sends a "cleared" event, so the alert latches — surviving HA restarts — until you press the paired **Clear Water Alert** button after emptying/re‑inserting the tank; the sensor's `changed_at` attribute carries the last event/clear time for custom automations. None of these expose a live PM2.5 or room temp/humidity beyond what's listed — those are Bluetooth‑only in the Govee app.
+**Other sensors.** Air‑quality/CO₂ monitors (H5106, H5140) expose CO₂ (ppm), AQI, temperature and humidity from the cloud poll (not MQTT). The H5127 presence sensor reports **occupancy** in real time over MQTT. Dehumidifiers surface a **Water Tank Full** sensor driven by Govee's official event push (API key only — no account login needed); it fires when the tank is full **or** the bucket is pulled out. Govee never sends a "cleared" event, so the alert latches — surviving HA restarts — until you press the paired **Clear Water Alert** button after emptying/re‑inserting the tank; the sensor's `changed_at` attribute carries the last event/clear time for custom automations. With account login the H7150 needs no button and gets none: its status push carries the bucket switch, so the sensor turns on when the bucket is full or out and off once it is back, even when the event never arrives, and `changed_at` marks each change. An install that already has its button keeps it until you disable or delete it, so automations that press it keep working. None of these expose a live PM2.5 or room temp/humidity beyond what's listed — those are Bluetooth‑only in the Govee app.
 
 **Want real‑time (~2 s) readings?** Govee thermometers broadcast over Bluetooth:
 
@@ -398,7 +434,7 @@ Some gateway‑bridged sensors are listed by Govee with no reading attached. Whe
 
 All kettles get a power switch and a water‑temperature sensor whose unit follows what the kettle declares, even when the API‑unit option is set.
 
-**H7175 and H7170.** A **water heater** entity carries the target temperature, the brew modes and power; the existing power switch keeps its entity and is named "Power". Mode states are fixed keys, shown translated: `off`, `custom_1`–`custom_4`, `green_tea`, `oolong_tea`, `coffee`, `black_tea_boil` and `manual` (a target set directly, with no preset). Choosing a mode while the kettle is off switches it on in that mode; setting the target selects `manual`. A **Brew mode** selector offers the same keys and only selects the mode, as the Govee app does; its options are what automations and dashboard buttons should use (`select.select_option` with `option: green_tea`, ...).
+**H7175, H7170 and H7173.** A **water heater** entity carries the target temperature, the brew modes and power; the existing power switch keeps its entity and is named "Power". Mode states are fixed keys, shown translated: `off`, `custom_1`–`custom_4`, `green_tea`, `oolong_tea`, `coffee`, `black_tea_boil` and `manual` (a target set directly, with no preset). Choosing a mode while the kettle is off switches it on in that mode; setting the target selects `manual`. A **Brew mode** selector offers the same keys and only selects the mode, as the Govee app does; its options are what automations and dashboard buttons should use (`select.select_option` with `option: green_tea`, ...).
 
 A kettle starts heating on command but does not report until asked, so after a command the integration re‑reads it twice (after 5 and 20 seconds) and polls a heating kettle every cycle, both only while the daily request budget allows. A value the kettle pushed, or a command just set, is kept over a cloud read that still shows the old value for up to 45 seconds.
 
@@ -406,7 +442,7 @@ With account login the kettle's real‑time push updates the water temperature a
 
 **Custom slot labels.** Govee's API only calls the custom slots Custom 1–4. In ⚙️ Configure → *Kettle slot labels* you can give them labels (for example the names from the Govee app). Labels are display text only: the mode stays `custom_1`–`custom_4`, so automations keep working when a label changes, and the labels appear in the water heater's and Brew mode selector's `labels` attribute for dashboards.
 
-The H717A keeps its power switch and temperature sensor; its frames are unknown. The H7170 shares the H7175 frames (verified on hardware); its button events are not confirmed.
+**H717A.** Its cloud capabilities give it the **water heater** and **Brew mode** selector, with the app's mode names (Black Tea/Boil, Green Tea, Oolong Tea, Coffee) and `manual` for a temperature set directly (workMode 1). With account login, its AWS IoT frames are decoded too (layout in `docs/research/2026-12-12_h717a-kettle-frames.md`): live mode, target and water temperature (its cloud poll lags), heating status, keep warm and minutes left, **On base**, **No water** (it switched itself off empty, until lifted), **Fault** (`temp_ctrlerr` other than 0, taken as the E1/E2 the manual says to unplug for; never seen), the **Scheduled start** set in the app, and controls for **Keep warm**, **Keep warm duration** (30–120 min, while keep warm is on), each preset's **temperature** (°F) and **Beep alert**. Those controls are written as frames over AWS IoT (confirmed on hardware) and show only what the kettle reports back. As in the Govee app, a preset's temperature can be changed only while the kettle is off (the presets show as unavailable while it is on), and the kettle then selects that preset. Choosing a Brew mode or a target temperature selects it without switching the kettle on (with account login; over the cloud API alone, the kettle starts). A beep or unit change made in the app shows after the kettle's next full status. No button event (not confirmed on this kettle). Its frames are also recorded in diagnostics (`recent_frames`) and by the `custom_components.govee.kettle.capture` logger at `debug`. The H7170 shares the H7175 frames (verified on hardware); its button events are not confirmed.
 
 ---
 
@@ -414,11 +450,11 @@ The H717A keeps its power switch and temperature sensor; its frames are unknown.
 
 - Everything runs through Govee's cloud unless a device supports the LAN API or is within Bluetooth range; there is no fully local mode.
 - The developer API allows 100 requests per minute and 10,000 per day per key. Every state poll costs one request per device, so large installs should raise the polling interval and let MQTT push carry the updates.
-- Govee does not report the active scene, per-segment colors, or several appliance settings, so those entities keep the last value the integration sent (optimistic state) and restore it across restarts.
+- Govee does not report the active scene, per-segment colors (except on the H1811), or several appliance settings, so those entities keep the last value the integration sent (optimistic state) and restore it across restarts.
 - Thermometer readings refresh on Govee's schedule, typically every 10 minutes for Wi-Fi sensors and up to an hour for Bluetooth sensors behind a gateway; see [Thermometers & sensors](#thermometers--sensors).
 - Account login, real-time MQTT, LAN control, and Bluetooth passthrough use undocumented interfaces that can stop working when Govee changes them. The developer API path is the stable one.
 - Tap-to-Run scenes skip Tap-to-Runs whose steps only work over Bluetooth. They rely on Govee's private app API, which can change without notice.
-- Bluetooth-only devices are not supported here; use Home Assistant's built-in `govee_ble` integration for those.
+- Other Bluetooth-only devices are not supported here; use Home Assistant's built-in `govee_ble` integration for those. The H6604's opt-in **Bluetooth-only devices** option is the exception described above.
 - One Govee account carries one real-time session: two Home Assistant installs signed in to the same account evict each other from AWS IoT in turn. Use separate accounts.
 
 ---

@@ -57,13 +57,16 @@ from bleak_retry_connector import (  # type: ignore[attr-defined]
     establish_connection,
 )
 
+from ..const import BLE_COLOR_VIDEO_ONLY_SKUS, BLE_LEGACY_COLOR_SKUS
+
 from .ble_crypto import (
     GoveeBLESession,
     async_establish_session,
     async_supports_encryption,
 )
-from .ble_packet import build_packet
-from .ble_status import H6104Report, decode_h6104_status
+from .ble_crypto_v1 import GoveeBLEV1Session, async_establish_v1_session
+from .ble_packet import build_dreamview_packet, build_packet
+from .ble_status import H6104Report, H6604_HDMI_SIGNAL_QUERY, decode_h6104_status, decode_h6604_hdmi_signal
 
 if TYPE_CHECKING:
     from bleak.backends.device import BLEDevice
@@ -108,6 +111,9 @@ BLE_COMMAND_SUPPORTED_MODELS: frozenset[str] = frozenset(
         # "advertises BLE but ignores writes" before ble_crypto existed.
         # Field-tested on hardware: power, brightness and colour all confirmed.
         "H1270",
+        # Plaintext. Field-tested on hardware with state read-back: power,
+        # brightness (0-100) and colour (mode 0x0D only) all confirmed.
+        "H6008",
     }
 )
 
@@ -136,16 +142,16 @@ class LedPacketCmd(IntEnum):
 class LedColorMode(IntEnum):
     """Color-encoding mode byte for the COLOR command (Beshelmek, light.py:44-53).
 
-    Notable omission from PR #52: ``LEGACY = 0x0D`` is absent here because no
-    primary source (Beshelmek, Govee community captures, wez/govee2mqtt)
-    references it. PR #52's speculative addition of a ``LEGACY`` duplicate
-    frame has been dropped — if a specific old SKU turns out to need it, add
-    it back with an attached device capture as evidence.
+    ``LEGACY`` is not in the Beshelmek reference. It is used only for
+    ``BLE_LEGACY_COLOR_SKUS``, on the evidence of an H6008 capture:
+    ``33 05 02 ff 00 00`` is answered ``33 05 01`` and changes nothing, while
+    ``33 05 0d 00 ff 00`` is answered ``33 05 00`` and reads back as sent.
     """
 
     SINGLE = 0x02  # Beshelmek calls this "MANUAL"
     SCENES = 0x05
     MICROPHONE = 0x06
+    LEGACY = 0x0D
     SEGMENTS = 0x15
 
 
@@ -202,11 +208,17 @@ def _build_rgb_single_frame(r: int, g: int, b: int) -> bytes:
     return _build_frame(LedPacketCmd.COLOR, [LedColorMode.SINGLE, r, g, b])
 
 
-def _build_rgb_segmented_frame(r: int, g: int, b: int) -> bytes:
+def _build_rgb_legacy_frame(r: int, g: int, b: int) -> bytes:
+    """Build an RGB color command frame for ``BLE_LEGACY_COLOR_SKUS``."""
+    return _build_frame(LedPacketCmd.COLOR, [LedColorMode.LEGACY, r, g, b])
+
+
+def _build_rgb_segmented_frame(r: int, g: int, b: int, *, mask: tuple[int, int] = (0xFF, 0x7F)) -> bytes:
     """Build an RGB color command frame for segmented RGBIC devices.
 
     Payload format matches Beshelmek exactly (light.py:271-273) including the
-    ``0xFF 0x7F`` tail — NOT PR #52's ``0xFF 0xFF`` which had no primary source.
+    ``0xFF 0x7F`` default tail — NOT PR #52's speculative ``0xFF 0xFF``.
+    The H6604 uses its reference-derived 14-piece ``0xFF 0x3F`` mask.
     """
     return _build_frame(
         LedPacketCmd.COLOR,
@@ -221,8 +233,7 @@ def _build_rgb_segmented_frame(r: int, g: int, b: int) -> bytes:
             0x00,
             0x00,
             0x00,
-            0xFF,
-            0x7F,
+            *mask,
         ],
     )
 
@@ -256,6 +267,7 @@ class GoveeBLEDevice:
         refresh_ble_device: Callable[[], BLEDevice | None] | None = None,
         segmented: bool = False,
         legacy_uart: bool = False,
+        sku: str = "",
     ) -> None:
         """Initialize the device wrapper.
 
@@ -269,21 +281,25 @@ class GoveeBLEDevice:
             segmented: True if the device uses the segmented color encoding
                 (H6053, H6072, H6102, H6199-class RGBIC strips).
             legacy_uart: Use H6104's plaintext FFE1 write/notify endpoint.
+            sku: Verified model used to select H6604's v1 encrypted transport
+                and the H6008's color mode.
         """
         self._ble_device = ble_device
         self._refresh_ble_device = refresh_ble_device
         self._segmented = segmented
         self._legacy_uart = legacy_uart
+        self._sku = sku.upper()
         self._write_uuid = LEGACY_UART_CHARACTERISTIC_UUID if legacy_uart else WRITE_CHARACTERISTIC_UUID
         self._client: BleakClient | None = None
         # Set only for devices speaking the encrypted protocol, and only for
         # as long as the connection that negotiated it lives.
-        self._session: GoveeBLESession | None = None
+        self._session: GoveeBLESession | GoveeBLEV1Session | None = None
         self._state = GoveeBLEState()
         self._lock = asyncio.Lock()
         self._idle_disconnect_task: asyncio.Task[None] | None = None
         self._idle_disconnected = False
         self._report_callbacks: list[Callable[[H6104Report], None]] = []
+        self._hdmi_signal_callbacks: list[Callable[[bool], None]] = []
         self._pending_status: tuple[bytes, asyncio.Future[H6104Report]] | None = None
         self._power_read_validated = False
         self._status_frames: deque[str] = deque(maxlen=12)
@@ -340,6 +356,83 @@ class GoveeBLEDevice:
     def register_report_callback(self, callback: Callable[[H6104Report], None]) -> None:
         """Receive device reports separately from optimistic state callbacks."""
         self._report_callbacks.append(callback)
+
+    def register_hdmi_signal_callback(self, callback: Callable[[bool], None]) -> None:
+        """Receive the H6604 HDMI signal flag from reads and device notifications."""
+        self._hdmi_signal_callbacks.append(callback)
+
+    def _on_v1_report(self, frame: bytes) -> None:
+        """A read reply or device notification on a live v1 link, in receive order."""
+        signal = decode_h6604_hdmi_signal(frame)
+        if signal is not None:
+            self._emit_hdmi_signal(signal)
+
+    def _emit_hdmi_signal(self, signal: bool) -> None:
+        for callback in self._hdmi_signal_callbacks:
+            try:
+                callback(signal)
+            except Exception:
+                _LOGGER.exception("Error applying H6604 HDMI signal")
+
+    async def async_read_hdmi_signal(self) -> bool | None:
+        """Read whether the H6604's selected HDMI input has a picture, without changing the box.
+
+        A link this read opens is released straight away instead of being held
+        for ``DISCONNECT_DELAY``, so a periodic read never keeps the box's only
+        Bluetooth connection from the Govee app or a proxy slot. A link that is
+        already open (a recent command) keeps its own idle timer untouched. The
+        reply reaches listeners through the session's report callback, in
+        receive order with any notification. A missing reply is ``None``,
+        never "no signal".
+        """
+        if self._sku != "H6604":
+            return None
+        async with self._lock:
+            opened = not self.is_connected
+            try:
+                client = await self._ensure_connected()
+                session = self._session
+                if not isinstance(session, GoveeBLEV1Session):
+                    return None
+                try:
+                    reply = await session.async_query(
+                        client,
+                        self._write_uuid,
+                        H6604_HDMI_SIGNAL_QUERY,
+                        accept=lambda frame: decode_h6604_hdmi_signal(frame) is not None,
+                    )
+                except BaseException:
+                    # A late reply must not settle a later read on this link.
+                    await self._release_link()
+                    raise
+            finally:
+                if opened and self._client is not None:
+                    self._cancel_disconnect_timer()
+                    self._idle_disconnected = True
+                    await self._release_link()
+        return decode_h6604_hdmi_signal(reply)
+
+    async def _release_link(self) -> None:
+        """Disconnect under the caller's lock and finish even if the caller is cancelled.
+
+        A cancelled caller (e.g. a timeout around a read) would otherwise
+        abandon a client that is still connected while forgetting it, leaving
+        the box's only connection held with no owner to release it.
+        """
+        task = asyncio.get_running_loop().create_task(self._disconnect_client())
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Keep owning the cleanup through repeated cancellations
+                # (a read deadline, then an unload); re-raise once it's done.
+                cancelled = True
+            except Exception:  # surfaced by task.result() below
+                pass
+        if cancelled:
+            raise asyncio.CancelledError
+        task.result()
 
     def _emit_report(self, report: H6104Report) -> None:
         for callback in self._report_callbacks:
@@ -478,6 +571,8 @@ class GoveeBLEDevice:
         self._idle_disconnected = False
         if self._pending_status is not None and not self._pending_status[1].done():
             self._pending_status[1].set_exception(BleakError("Disconnected during status read"))
+        if isinstance(self._session, GoveeBLEV1Session):
+            self._session.on_disconnected()
         self._client = None
         # Frame counters restart at 1 on the next connection, so reusing this
         # session would encrypt with nonces the device has already seen.
@@ -542,12 +637,18 @@ class GoveeBLEDevice:
                     await client.start_notify(
                         self._write_uuid, lambda _sender, data: self._on_uart_notification(client, data)
                     )
+            elif self._sku == "H6604":
+                # This verified v1 SKU has no 2b12 version characteristic. An
+                # encrypted advertisement alone cannot distinguish v1 from v2.
+                self._session = await async_establish_v1_session(
+                    self._client, WRITE_CHARACTERISTIC_UUID, READ_CHARACTERISTIC_UUID, on_report=self._on_v1_report
+                )
             elif await async_supports_encryption(self._client):
                 self._session = await async_establish_session(
                     self._client, WRITE_CHARACTERISTIC_UUID, READ_CHARACTERISTIC_UUID
                 )
                 _LOGGER.debug("Negotiated encrypted BLE session with %s", self.address)
-        except Exception:
+        except BaseException:
             # Drop the link rather than caching a connected-but-unnegotiated
             # client. Keeping it would send the next command as plaintext,
             # which an encrypted device discards without raising — so the
@@ -583,9 +684,18 @@ class GoveeBLEDevice:
                     ]
                     _LOGGER.debug("Discovered GATT services for %s: %s", self.address, services)
                     raise BleakError(f"Control characteristic {self._write_uuid} was not found")
-                if self._session is not None:
-                    frame = self._session.wrap(frame)
-                await client.write_gatt_char(self._write_uuid, frame, response=False)
+                if isinstance(self._session, GoveeBLEV1Session):
+                    try:
+                        await self._session.async_write(client, self._write_uuid, frame)
+                    except BaseException:
+                        # No retry: after a timeout/cancel a late ack could
+                        # settle the next command with the same opcode.
+                        await self._disconnect_client()
+                        raise
+                else:
+                    if self._session is not None:
+                        frame = self._session.wrap(frame)
+                    await client.write_gatt_char(self._write_uuid, frame, response=False)
             finally:
                 self._reset_disconnect_timer()
 
@@ -627,12 +737,16 @@ class GoveeBLEDevice:
 
     async def turn_on(self) -> None:
         """Power the device on."""
+        if self._sku in BLE_COLOR_VIDEO_ONLY_SKUS:
+            raise BleakError("BLE power is not verified for this SKU")
         await self._write(_build_power_frame(True))
         self._state.power = True
         self._emit()
 
     async def turn_off(self) -> None:
         """Power the device off."""
+        if self._sku in BLE_COLOR_VIDEO_ONLY_SKUS:
+            raise BleakError("BLE power is not verified for this SKU")
         await self._write(_build_power_frame(False))
         self._state.power = False
         self._emit()
@@ -644,10 +758,18 @@ class GoveeBLEDevice:
         This matches Beshelmek's reference which uses 0-255 for every SKU it
         supports.
         """
+        if self._sku in BLE_COLOR_VIDEO_ONLY_SKUS:
+            raise BleakError("BLE brightness is not verified for this SKU")
         value = max(0, min(255, int(brightness)))
         await self._write(_build_brightness_frame(value))
         self._state.brightness = value
         self._emit()
+
+    async def set_video_mode(self) -> None:
+        """Return the verified H6604 to HDMI video sync, without changing input."""
+        if self._sku != "H6604":
+            raise BleakError("Direct video mode is only verified for H6604")
+        await self._write(build_dreamview_packet(self._sku))
 
     async def set_tv_mode(self, area: int = 1, sensitivity: int = 50) -> None:
         """Select H6104 video mode with screen area and sensitivity.
@@ -683,14 +805,18 @@ class GoveeBLEDevice:
     async def set_rgb(self, red: int, green: int, blue: int) -> None:
         """Set RGB color.
 
-        Picks the segmented or single-zone encoding based on
-        ``self._segmented``, which is set at setup time from the user's
-        "segmented mode" config flow choice (defaulted per-SKU from the
-        Beshelmek whitelist).
+        Picks the segmented, legacy or single-zone encoding based on
+        ``self._segmented`` and ``self._sku``, which are set when the device
+        is enrolled.
         """
         r, g, b = (max(0, min(255, int(v))) for v in (red, green, blue))
-        if self._segmented:
+        if self._sku == "H6604":
+            # Reference h60a6 whole-device RGB: 14 pieces, mask ff 3f.
+            frame = _build_rgb_segmented_frame(r, g, b, mask=(0xFF, 0x3F))
+        elif self._segmented:
             frame = _build_rgb_segmented_frame(r, g, b)
+        elif self._sku in BLE_LEGACY_COLOR_SKUS:
+            frame = _build_rgb_legacy_frame(r, g, b)
         else:
             frame = _build_rgb_single_frame(r, g, b)
         await self._write(frame)
@@ -729,3 +855,4 @@ class GoveeBLEDevice:
             self._idle_disconnected = False
             await self._disconnect_client()
             self._report_callbacks.clear()
+            self._hdmi_signal_callbacks.clear()

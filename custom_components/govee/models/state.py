@@ -7,11 +7,16 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from collections.abc import Iterable
+from datetime import datetime
+from collections.abc import Callable, Iterable
 from typing import Any, Protocol
 
+from functools import reduce
+from operator import xor
+
 from .energy_counter import answers_other_client, uptime_from_sta
-from .ice_maker import decode_ice_maker_status
+from .ice_maker import H8120_LIGHT_STYLES, decode_ice_maker_status
+from .scene_library import ReportedScene
 
 # Candidate keys a thermometer/hygrometer reading may hide behind. The Govee
 # state shape varies by SKU and transport: REST returns either a plain number
@@ -55,6 +60,33 @@ _SENSOR_HUMIDITY_MQTT_KEYS = (
 _PM25_FRAME_IGNORED_PREFIXES = frozenset(
     {"0000", "0003", "0100", "0101", "0102", "0103", "331a", "3315", "aa0d", "aa0e"}
 )
+
+
+# Mode bytes of a light's ``aa 05 <mode>`` report (docs/govee-protocol-reference.md
+# §6.4, the same values as the ``33 05 <mode>`` commands): a scene by its BLE
+# scene code, a DIY by its code, and the plain colour / colour temperature modes
+# (single-zone ``02``, segmented ``15``).
+MODE_REPORT_SCENE = 0x04
+MODE_REPORT_DIY = 0x0A
+MODE_REPORT_PLAIN_COLOUR = frozenset({0x02, 0x15})
+
+
+def _mode_report(frames: Iterable[bytes]) -> bytes | None:
+    """The first ``aa 05`` mode report among ``op.command`` frames: 20 bytes with a valid XOR checksum."""
+    return _checked_frame(frames, 0x05)
+
+
+def _checked_frame(frames: Iterable[bytes], command: int) -> bytes | None:
+    """The first ``aa <command>`` status frame of 20 bytes with a valid XOR checksum."""
+    for raw in frames:
+        if len(raw) != 20 or raw[0] != 0xAA or raw[1] != command:
+            continue
+        checksum = 0
+        for byte in raw[:19]:
+            checksum ^= byte
+        if checksum == raw[19]:
+            return raw
+    return None
 
 
 def _coerce_int(value: Any) -> int | None:
@@ -191,6 +223,14 @@ class ProbeReading:
     ambient_min: float | None = None
 
 
+@dataclass(frozen=True)
+class ProjectorLight:
+    """One light of a multi-light projector (H1811, #326)."""
+
+    color: RGBColor
+    brightness: int  # 0-100
+
+
 @dataclass
 class GoveeDeviceState:
     """Mutable device state updated from API or MQTT.
@@ -211,6 +251,11 @@ class GoveeDeviceState:
     active_diy_scene: str | None = None  # DIY scene ID (separate from regular scenes)
     active_snapshot: int | None = None  # Active saved snapshot id (issue #114)
     segments: list[SegmentState] = field(default_factory=list)
+    # H1811 projector (#326): lights by index and the bubble flow rate, from its
+    # AWS IoT status frames and accepted writes. Empty/None until known.
+    projector_lights: dict[int, ProjectorLight] = field(default_factory=dict)
+    bubble_flow: int | None = None
+    bubble_direction: int | None = None  # 1 rising, 0 sinking (firmware 1.00.07+)
     diy_style: str | None = None  # DIY animation style (Fade, Jumping, etc.)
     diy_style_value: int | None = None  # DIY animation style numeric value (0-4)
     music_mode_enabled: bool | None = None  # Music mode on/off state (legacy BLE)
@@ -279,6 +324,17 @@ class GoveeDeviceState:
     # diagnostics: its byte 4 top bit is an unknown flag, see kettle/frames.py).
     kettle_on_base: bool | None = None
     kettle_base_frame: str | None = None
+    # H717A: boil-dry stop (aa 17 00 01 01), until the kettle is lifted.
+    kettle_no_water: bool | None = None
+    # H717A ``sta.temp_ctrlerr``: 0 normally; a non-zero value is taken as the
+    # fault the screen shows as E1/E2 (manual: unplug, contact support).
+    kettle_fault_code: int | None = None
+    # H717A scheduled start (aa 23): whether one is set, and its start (kept
+    # after it is cleared, as the kettle reports it).
+    kettle_schedule_enabled: bool | None = None
+    kettle_schedule_start: datetime | None = None
+    # H717A Beep Alert (aa 1f 06), a setting of the Govee app.
+    kettle_beep: bool | None = None
 
     # Purifier state
     purifier_mode: int | None = None  # Purifier mode value (1=Sleep, 2=Low, 3=High, etc.)
@@ -287,7 +343,7 @@ class GoveeDeviceState:
     # Target humidity (Auto mode) and manual speed are both carried in
     # ``mode_value`` above; the humidifier entity interprets it based on
     # ``work_mode``. Only the event flag needs its own field.
-    water_full: bool | None = None  # Dehumidifier water-tank-full event
+    water_full: bool | None = None  # Dehumidifier water tank full or bucket out (event, or H7150 aa 17 frame)
     # Configured humidity setpoint from the range::humidity capability (H7152,
     # issue #114). Distinct from the Auto-mode modeValue setpoint used by the
     # H7150 — see GoveeDevice.auto_mode_value_is_setpoint.
@@ -307,10 +363,13 @@ class GoveeDeviceState:
     # the AWS IoT ``sta.stc`` status; full bin and water shortage also from
     # the OpenAPI event pushes. All are push-only, so the Developer poll
     # carries them over.
+    ice_production_grams: int | None = None
+    ice_cleaning_hours: int | None = None
     ice_maker_run_state: str | None = None
     ice_full: bool | None = None
     water_shortage: bool | None = None
     ice_bin_removed: bool | None = None
+    ice_nightlight_style: str | None = None
     ice_maker_off_reasons: tuple[str, ...] | None = None
 
     # Hose-connection mode for pump-model dehumidifiers (H7152 "Max"),
@@ -391,6 +450,15 @@ class GoveeDeviceState:
     ceiling_fan_speed: int | None = None
     ceiling_fan_reverse: bool | None = None
     ceiling_fan_swing: bool | None = None
+
+    # Speaker volume of a sound projector (H6093, #366), 1-100. The Developer
+    # API has no field for it: set only from the ``aa 34`` push frame
+    # (:meth:`update_sound_volume_from_frames`) or an optimistic write.
+    sound_volume: int | None = None
+    # Whether that projector's sound is playing, and the sound to start again
+    # (#378): 0 when the running scene has none, None when unknown.
+    sound_playing: bool | None = None
+    sound_id: int | None = None
 
     # Last activated scene (for restoring after music mode off)
     last_scene_id: str | None = None
@@ -715,6 +783,63 @@ class GoveeDeviceState:
             return True
         return False
 
+    def update_sound_volume_from_frames(self, frames: Iterable[bytes]) -> bool:
+        """Apply the speaker volume from an ``aa 34`` status frame (H6093, #366).
+
+        Layout: ``aa 34 .. .. <play> .. <volume> ..``. Byte 6 is the volume
+        in percent, but only while byte 4 bit 7 says the sound is playing:
+        once stopped the device reports ``01`` there whatever the slider
+        says, so a stopped frame leaves the last volume. Only a full 20-byte
+        frame with a valid XOR checksum and a volume of 1-100 counts.
+
+        Args:
+            frames: Decoded (not base64) frames from ``op.command``.
+
+        Returns:
+            True if a volume frame was applied.
+        """
+        for raw in frames:
+            if len(raw) != 20 or raw[0] != 0xAA or raw[1] != 0x34:
+                continue
+            checksum = 0
+            for byte in raw[:19]:
+                checksum ^= byte
+            if checksum != raw[19] or not raw[4] & 0x80 or not 1 <= raw[6] <= 100:
+                continue
+            self.sound_volume = raw[6]
+            return True
+        return False
+
+    def update_sound_from_frames(self, frames: Iterable[bytes]) -> bool:
+        """Apply whether the sound plays, and which one, from a status push (H6093, #378).
+
+        - ``aa 34``: byte 4 bit 7 is set while the sound plays, and byte 5 is
+          then the sound's id (0 once stopped).
+        - ``aa 05 04 <code, 2 bytes> <sound id>``: the running scene's own
+          sound, reported while stopped too; 0 for a scene without one.
+
+        The scene's sound wins, since it is the one to start again. Without a
+        scene report, or for a scene with no sound, the playing sound is kept.
+        Any other mode ends the scene, so its sound is forgotten.
+
+        Args:
+            frames: Decoded (not base64) frames from ``op.command``.
+
+        Returns:
+            True if the playing state or the sound changed.
+        """
+        frames = list(frames)
+        before = (self.sound_playing, self.sound_id)
+        mode = _checked_frame(frames, 0x05)
+        if mode is not None:
+            self.sound_id = mode[5] if mode[2] == MODE_REPORT_SCENE else None
+        sound = _checked_frame(frames, 0x34)
+        if sound is not None:
+            self.sound_playing = bool(sound[4] & 0x80)
+            if self.sound_playing and sound[5] and not self.sound_id:
+                self.sound_id = sound[5]
+        return (self.sound_playing, self.sound_id) != before
+
     def update_dreamview_from_frames(self, frames: Iterable[bytes]) -> bool:
         """Apply the light's own ``aa 05 <mode>`` mode report to DreamView (H66A0, #213).
 
@@ -730,19 +855,100 @@ class GoveeDeviceState:
         Returns:
             True if ``dreamview_enabled`` changed.
         """
-        for raw in frames:
-            if len(raw) != 20 or raw[0] != 0xAA or raw[1] != 0x05:
-                continue
-            checksum = 0
-            for byte in raw[:19]:
-                checksum ^= byte
-            if checksum != raw[19]:
-                continue
-            enabled = raw[2] == 0x00
-            changed = self.dreamview_enabled != enabled
-            self.dreamview_enabled = enabled
-            return changed
-        return False
+        report = _mode_report(frames)
+        if report is None:
+            return False
+        enabled = report[2] == 0x00
+        changed = self.dreamview_enabled != enabled
+        self.dreamview_enabled = enabled
+        return changed
+
+    def update_scene_from_frames(
+        self,
+        frames: Iterable[bytes],
+        resolve_scene: Callable[[int], ReportedScene | None],
+        known_diy: Callable[[str], bool],
+    ) -> bool:
+        """Apply a light's own ``aa 05 <mode>`` report to its scene and DIY state.
+
+        The Developer API never reports a running scene, so a scene started
+        in the Govee app or by the light's own schedule left the effect empty.
+        The mode report travels in every AWS IoT status push:
+
+        - ``aa 05 04 <code, 2 bytes LE>``: a scene, by its BLE scene code.
+          ``resolve_scene`` returns the scene, or None when it cannot tell
+          (no scene library loaded yet, or a code the library does not list),
+          which keeps the catalog scene as it was rather than give it a
+          made-up name. Any DIY ends, and so does music mode.
+        - ``aa 05 0a <code, 4 bytes LE>``: a DIY, by the code the ``33 05 0a``
+          DIY command carries. The catalog scene and music mode end. A code
+          ``known_diy`` does not recognise is stored only while no DIY is
+          shown, since a DIY started from Home Assistant may be listed under
+          another number.
+        - ``aa 05 02`` / ``aa 05 15``: a plain colour or colour temperature,
+          so neither a scene nor a DIY runs.
+
+        Video mode (``00``, DreamView, see :meth:`update_dreamview_from_frames`)
+        and the music modes are left alone, and so is the colour. Only a full
+        20-byte frame with a valid XOR checksum counts.
+
+        Args:
+            frames: Decoded (not base64) frames from ``op.command``.
+            resolve_scene: Scene code to scene, or None when unknown.
+            known_diy: Whether a DIY id (as ``active_diy_scene`` holds it) is
+                one of the device's DIY scenes.
+
+        Returns:
+            True if the scene, DIY or music state changed.
+        """
+        report = _mode_report(frames)
+        if report is None:
+            return False
+        before = self._scene_fields()
+        mode = report[2]
+        if mode == MODE_REPORT_SCENE:
+            scene = resolve_scene(int.from_bytes(report[3:5], "little"))
+            self.active_diy_scene = None
+            self._end_music_mode()
+            if scene is not None:
+                self.active_scene = scene.scene_id
+                self.active_scene_param_id = scene.param_id
+                self.active_scene_name = scene.name
+        elif mode == MODE_REPORT_DIY:
+            diy_id = str(int.from_bytes(report[3:7], "little"))
+            self._clear_catalog_scene()
+            self._end_music_mode()
+            if not self.active_diy_scene or known_diy(diy_id):
+                self.active_diy_scene = diy_id
+        elif mode in MODE_REPORT_PLAIN_COLOUR:
+            self._clear_catalog_scene()
+            self.active_diy_scene = None
+        return self._scene_fields() != before
+
+    def _scene_fields(self) -> tuple[Any, ...]:
+        """The fields a mode report can change, for change detection."""
+        return (
+            self.active_scene,
+            self.active_scene_name,
+            self.active_scene_param_id,
+            self.active_diy_scene,
+            self.music_mode_enabled,
+            self.music_mode_value,
+            self.music_mode_name,
+        )
+
+    def _clear_catalog_scene(self) -> None:
+        """Forget the active catalog scene."""
+        self.active_scene = None
+        self.active_scene_name = None
+        self.active_scene_param_id = None
+
+    def _end_music_mode(self) -> None:
+        """Music mode is over, if it was on: another mode is running."""
+        if self.music_mode_enabled:
+            self.music_mode_enabled = False
+            self.music_mode_value = None
+            self.music_mode_name = None
 
     def update_ceiling_fan_from_frames(self, frames: Iterable[bytes]) -> bool:
         """Apply the status frames a ceiling-fan combo carries in its AWS push.
@@ -807,9 +1013,9 @@ class GoveeDeviceState:
         self.toggles["backgroundLightToggle"] = background
         self.power_state = any_lit
 
-    def update_temperature_from_frames(self, frames: Iterable[bytes]) -> bool:
-        """Apply the live temperature and humidity readings a pump-model
-        dehumidifier (H7152) carries in its AWS IoT push.
+    def update_temperature_from_frames(self, frames: Iterable[bytes], subtype: int = 0x81) -> bool:
+        """Apply the live temperature and humidity readings a dehumidifier
+        (H7152, H7151, H7150) carries in its AWS IoT push.
 
         The H7152 has no ``sensorTemperature``/``sensorHumidity`` capability
         at all (confirmed: absent from the discovered capabilities list even
@@ -838,14 +1044,19 @@ class GoveeDeviceState:
         zero residual error against the app's own displayed temperature and
         humidity alike.
 
+        The H7150 sends the same packed value with sub-type ``0x01``
+        (``aa 10 01``), so the caller passes the SKU's sub-type
+        (``FRAME_CLIMATE_DEHUMIDIFIER_SUBTYPES``).
+
         Args:
             frames: Decoded (not base64) frames from ``op.command``.
+            subtype: The frame's third byte for this SKU (``0x81`` or ``0x01``).
 
         Returns:
             True if the frame was recognised.
         """
         for raw in frames:
-            if len(raw) >= 6 and raw[0] == 0xAA and raw[1] == 0x10 and raw[2] == 0x81:
+            if len(raw) >= 6 and raw[0] == 0xAA and raw[1] == 0x10 and raw[2] == subtype:
                 packed = (raw[3] << 16) | (raw[4] << 8) | raw[5]
                 self.sensor_temperature = round((packed // 1000) / 10.0, 1)
                 self.sensor_humidity = round((packed % 1000) / 10.0, 1)
@@ -1136,6 +1347,27 @@ class GoveeDeviceState:
             self.active_scene_param_id = None
             self.active_diy_scene = None
 
+    def update_ice_maker_from_frames(self, frames: list[bytes]) -> None:
+        """Apply independently reported H8120 telemetry values from checksum-valid frames."""
+        valid = {frame for frame in frames if len(frame) == 20 and reduce(xor, frame) == 0}
+        masses = {int.from_bytes(frame[3:5], "big") for frame in valid if frame.startswith(b"\xaa\xc1\x02")}
+        if masses:
+            self.ice_production_grams = masses.pop() if len(masses) == 1 else None
+        hours = {frame[5] for frame in valid if frame.startswith(b"\xaa\x27")}
+        if hours:
+            self.ice_cleaning_hours = hours.pop() if len(hours) == 1 else None
+
+        lights = [frame for frame in valid if frame.startswith(b"\xaa\x1b")]
+        toggles = {frame[3] for frame in lights}
+        if len(toggles) == 1 and toggles <= {0, 1}:
+            self.toggles["nightlightToggle"] = bool(toggles.pop())
+        levels = {frame[4] for frame in lights}
+        if len(levels) == 1 and (level := levels.pop()) <= 100:
+            self.brightness = level
+        styles = {frame[10] for frame in valid if frame.startswith(b"\xac\x00\x04")}
+        if styles:
+            self.ice_nightlight_style = H8120_LIGHT_STYLES.get(styles.pop()) if len(styles) == 1 else None
+
     def update_ice_maker_from_status(self, sta: object) -> bool:
         """Apply an ice maker's ``sta.stc`` status (#329); True if it decoded."""
         status = decode_ice_maker_status(sta)
@@ -1172,6 +1404,36 @@ class GoveeDeviceState:
         for raw in frames:
             if len(raw) >= 13 and raw[0] == 0xAA and raw[1] == 0x17:
                 self.pump_state = raw[12] == 0x01
+                return True
+        return False
+
+    def update_water_full_from_frames(self, frames: Iterable[bytes]) -> bool:
+        """Apply the bucket switch an H7150 carries in its AWS IoT push.
+
+        Byte 5 of the ``aa 17`` status frame is ``0x01`` while the bucket is
+        full or pulled out and ``0x00`` once it is back in place. Captured live
+        with status queries every 10 s while the bucket was pulled for about
+        76 s: byte 5 was the only byte that changed in any frame, and the
+        checksum followed it. A real fill with the bucket in place kept it at
+        ``0x01`` across 16 status pushes until the bucket was emptied. A live
+        level flag, unlike the OpenAPI
+        ``waterFullEvent`` (edge-only, never cleared, and silent for days on
+        some accounts), so it both sets and clears the water-tank sensor.
+        Matched on the captured ``aa 17 01`` prefix: the H7152 sends its pump
+        fault as ``aa 17 00`` with a different layout. Any other byte-5 value
+        is skipped (not seen yet).
+
+        Args:
+            frames: Decoded (not base64) frames from ``op.command``.
+
+        Returns:
+            True if the frame was recognised and applied.
+        """
+        for raw in frames:
+            if len(raw) >= 6 and raw[0] == 0xAA and raw[1] == 0x17 and raw[2] == 0x01:
+                if raw[5] not in (0x00, 0x01):
+                    continue
+                self.water_full = raw[5] == 0x01
                 return True
         return False
 

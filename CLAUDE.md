@@ -52,7 +52,7 @@ custom_components/govee/
 ├── switch.py            # Plugs, toggles, music mode, DreamView, probe polling
 ├── fan.py               # Tower fans and ceiling fans
 ├── humidifier.py        # Humidifiers and dehumidifiers
-├── water_heater.py      # H7175 kettle
+├── water_heater.py      # Kettles with sliderTemperature/workMode (H7175, H7170, H717A)
 ├── number.py            # Music sensitivity, heater target, probe limits
 ├── sensor.py            # Readings and diagnostic sensors
 ├── binary_sensor.py     # Connectivity, leak, occupancy, water-tank sensors
@@ -64,6 +64,7 @@ custom_components/govee/
 ├── diagnostics.py       # Diagnostics for troubleshooting
 ├── scene.py            # Tap-to-Run scenes (account login, option)
 ├── scene_cache.py       # Scene / DIY scene cache with TTL
+├── scene_library_cache.py # App scene library per SKU, for the scene code a light reports
 ├── transport_health.py  # Per-device, per-transport health tracker
 ├── ble_advertisement.py # BLE advertisement correlation and enrolment
 ├── ble_passthrough.py   # BLE frames tunnelled over AWS IoT
@@ -78,6 +79,7 @@ custom_components/govee/
 ├── models/              # Domain models (frozen devices/commands, mutable state)
 │   ├── device.py        # GoveeDevice, GoveeCapability, leak sensor models
 │   ├── state.py         # GoveeDeviceState, RGBColor
+│   ├── scene_library.py # App scene library: scene code -> scene, Developer-list match
 │   ├── commands.py      # Command pattern implementations
 │   ├── one_click.py     # Tap-to-Run models parsed from the account list
 │   └── transport.py     # TransportHealth
@@ -91,6 +93,7 @@ custom_components/govee/
     ├── ble*.py          # Direct BLE transport, packets, crypto
     ├── mqtt_control.py  # Native MQTT command mapping
     ├── probe_thermometer.py # Probe thermometer frames
+    ├── projector.py     # H1811 projector light upload and status frames
     └── exceptions.py    # Exception hierarchy
 ```
 
