@@ -34,6 +34,7 @@ except ImportError:  # pragma: no cover — HA installs without Bluetooth
 
 from homeassistant.core import HomeAssistant, callback
 
+from .api.protocol import BLE_MANUFACTURER_MODERN, PROFILES, Transport
 from .const import BLE_ADDRESS_PLUS_ONE_SKUS, BLE_COLOR_VIDEO_ONLY_SKUS, GOVEE_BLE_MANUFACTURER_IDS
 
 if TYPE_CHECKING:
@@ -43,6 +44,29 @@ _LOGGER = logging.getLogger(__name__)
 
 # BLE advertising name prefixes used by Govee devices.
 _BLE_NAME_PREFIXES = ("Govee_*", "ihoment_*", "GBK_*")
+
+
+def needs_encrypted_ble(sku: str, service_info: Any) -> bool:
+    """Whether this unit ignores the plaintext command frames.
+
+    Fork: some models ship in two hardware generations. The newer one answers
+    only an encrypted session, which has no command path here, and the writes
+    are unacked, so it would drop every command that is reported as sent. An
+    advert without manufacturer data does not say which generation it is.
+
+    Args:
+        sku: Device model.
+        service_info: The unit's advertisement.
+
+    Returns:
+        True unless the advert shows the older generation, for models whose
+        profile records an encrypted transport. False for every other model.
+    """
+    profile = PROFILES.get(sku.upper())
+    if profile is None or not profile.carries(Transport.BLE_ENCRYPTED):
+        return False
+    manufacturer_data = service_info.manufacturer_data
+    return not manufacturer_data or BLE_MANUFACTURER_MODERN in manufacturer_data
 
 
 def parse_ble_only_devices(raw: str) -> list[str]:
@@ -297,6 +321,10 @@ class BleAdvertisementHandler:
                     coord._devices[matched_id].name,
                     ble_sku,
                 )
+            return
+
+        # Fork: LAN and the cloud carry a unit that takes only encrypted frames.
+        if needs_encrypted_ble(ble_sku, service_info):
             return
 
         # Only wake entities when something actually changed: advertisements

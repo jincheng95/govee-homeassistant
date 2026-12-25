@@ -154,3 +154,35 @@ def test_id_without_a_mac_still_enrolls_on_sku_but_is_never_repointed(coordinato
 
     assert enrolled.address == "AA:BB:CC:DD:EE:FF"
     enrolled.set_ble_device_and_advertisement_data.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("manufacturer_data", "enrolled"),
+    [
+        ({0x8802: b"\xec\x00\x01\x01\x01"}, True),
+        ({0x8843: b"\xec\x00\x01\x01\x01"}, False),
+        ({}, False),
+    ],
+    ids=["older generation", "encrypted generation", "generation unknown"],
+)
+def test_an_h6076_enrols_only_when_it_takes_plaintext_frames(
+    monkeypatch, coordinator, mock_light_device, manufacturer_data, enrolled
+):
+    """Its writes are unacked, so an encrypted unit would drop them unnoticed."""
+    object.__setattr__(mock_light_device, "sku", "H6076")
+    monkeypatch.setattr(ble_mod, "BLE_COMMAND_SUPPORTED_MODELS", frozenset({"H6076"}), raising=False)
+    advert = _advert("H6076")
+    advert.manufacturer_data = manufacturer_data
+
+    coordinator._ble_handler.handle_advertisement(advert)
+
+    assert (DEVICE_ID in coordinator._ble_devices) is enrolled
+
+
+def test_the_generation_check_leaves_other_models_alone(coordinator, mock_light_device):
+    advert = _advert(mock_light_device.sku)
+    advert.manufacturer_data = {0x8843: b"\x00"}
+
+    coordinator._ble_handler.handle_advertisement(advert)
+
+    assert DEVICE_ID in coordinator._ble_devices
