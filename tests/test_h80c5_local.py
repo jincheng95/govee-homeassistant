@@ -615,6 +615,7 @@ class TestSettingsQuery:
         assert sent == [[_frame(0xAA, 0xA3)], [_frame(0xAA, 0x41)]]
         assert [frame[19] for (frame,) in sent] == [0x09, 0xEB]
         assert send.await_args_list[0].args[:4] == (coordinator, DEVICE_ID, SKU, get_profile(SKU))
+        assert all(c.kwargs["query"] is True for c in send.await_args_list)
 
     async def test_only_sent_queries_count(self) -> None:
         with patch.object(raw_status.mqtt_raw_write, "async_send_frames", AsyncMock(return_value=False)):

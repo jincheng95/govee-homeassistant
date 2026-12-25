@@ -298,6 +298,18 @@ class TestEnvelope:
         coordinator._record_transport_send.assert_called_once_with(DEVICE_ID, "mqtt")
 
     @pytest.mark.asyncio
+    async def test_a_query_is_not_recorded_as_a_command(self):
+        """A command timestamp would end the trust in the last LAN power read."""
+        coordinator = _coordinator()
+
+        sent = await mqtt_raw_write.async_send_frames(
+            coordinator, DEVICE_ID, LAN_SKU, get_profile(LAN_SKU), [bytes.fromhex(GOLDEN_SEG0_RED)], query=True
+        )
+
+        assert sent is True
+        coordinator._record_transport_send.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_no_frames_is_never_published(self):
         coordinator = _coordinator()
 

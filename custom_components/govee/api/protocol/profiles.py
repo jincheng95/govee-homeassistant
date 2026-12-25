@@ -81,6 +81,9 @@ class Transport(str, Enum):
 BLE_MANUFACTURER_MODERN: Final = 0x8843
 """Advertisement manufacturer id of the modern stack (LAN raw + encrypted BLE)."""
 
+BLE_MANUFACTURER_PLAINTEXT_H6076: Final = 0x8802
+"""Advertisement manufacturer id of the H6076 generation that takes plaintext BLE."""
+
 BLE_MANUFACTURER_LEGACY: Final = 0x8803
 """Advertisement manufacturer id of the legacy stack (plaintext BLE only)."""
 

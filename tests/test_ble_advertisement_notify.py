@@ -162,8 +162,9 @@ def test_id_without_a_mac_still_enrolls_on_sku_but_is_never_repointed(coordinato
         ({0x8802: b"\xec\x00\x01\x01\x01"}, True),
         ({0x8843: b"\xec\x00\x01\x01\x01"}, False),
         ({}, False),
+        ({0x004C: b"\x02\x15"}, False),
     ],
-    ids=["older generation", "encrypted generation", "generation unknown"],
+    ids=["older generation", "encrypted generation", "no company ID", "foreign company ID"],
 )
 def test_an_h6076_enrols_only_when_it_takes_plaintext_frames(
     monkeypatch, coordinator, mock_light_device, manufacturer_data, enrolled

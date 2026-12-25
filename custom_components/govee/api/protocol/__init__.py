@@ -44,6 +44,7 @@ from .packets import chunk_effect, commit_frame, upload_effect
 from .profiles import (
     BLE_MANUFACTURER_LEGACY,
     BLE_MANUFACTURER_MODERN,
+    BLE_MANUFACTURER_PLAINTEXT_H6076,
     PROFILES,
     UNKNOWN,
     Capability,
@@ -65,6 +66,7 @@ from .status import SCHEDULE_QUERIES, SETTING_QUERIES, LightTimer, SleepTimer, S
 __all__ = [
     "BLE_MANUFACTURER_LEGACY",
     "BLE_MANUFACTURER_MODERN",
+    "BLE_MANUFACTURER_PLAINTEXT_H6076",
     "DIRECTIONS",
     "DIRECTION_CCW",
     "DIRECTION_CW",

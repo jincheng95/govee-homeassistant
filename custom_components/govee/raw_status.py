@@ -295,6 +295,7 @@ async def async_query_settings(coordinator: GoveeCoordinator, device_id: str, *,
                 profile,
                 [codec.query(*query)],
                 what=f"{capability.value} read",
+                query=True,
             ):
                 sent += 1
                 await asyncio.sleep(MQTT_STATUS_QUERY_SPACING)

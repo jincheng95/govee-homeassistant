@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover — HA installs without Bluetooth
 
 from homeassistant.core import HomeAssistant, callback
 
-from .api.protocol import BLE_MANUFACTURER_MODERN, PROFILES, Transport
+from .api.protocol import BLE_MANUFACTURER_PLAINTEXT_H6076, PROFILES, Transport
 from .const import BLE_ADDRESS_PLUS_ONE_SKUS, BLE_COLOR_VIDEO_ONLY_SKUS, GOVEE_BLE_MANUFACTURER_IDS
 
 if TYPE_CHECKING:
@@ -51,8 +51,9 @@ def needs_encrypted_ble(sku: str, service_info: Any) -> bool:
 
     Fork: some models ship in two hardware generations. The newer one answers
     only an encrypted session, which has no command path here, and the writes
-    are unacked, so it would drop every command that is reported as sent. An
-    advert without manufacturer data does not say which generation it is.
+    are unacked, so it would drop every command that is reported as sent. Only
+    the older generation's company ID clears a unit; any other advert does not
+    say which generation it is.
 
     Args:
         sku: Device model.
@@ -65,8 +66,7 @@ def needs_encrypted_ble(sku: str, service_info: Any) -> bool:
     profile = PROFILES.get(sku.upper())
     if profile is None or not profile.carries(Transport.BLE_ENCRYPTED):
         return False
-    manufacturer_data = service_info.manufacturer_data
-    return not manufacturer_data or BLE_MANUFACTURER_MODERN in manufacturer_data
+    return BLE_MANUFACTURER_PLAINTEXT_H6076 not in service_info.manufacturer_data
 
 
 def parse_ble_only_devices(raw: str) -> list[str]:

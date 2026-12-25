@@ -93,6 +93,7 @@ async def async_send_frames(
     frames: Sequence[bytes],
     *,
     what: str = "frames",
+    query: bool = False,
 ) -> bool:
     """Publish pre-built frames as one ``ptReal`` envelope. True when sent.
 
@@ -107,6 +108,8 @@ async def async_send_frames(
         profile: The device's SKU profile (read for the transport gate).
         frames: The frames to publish.
         what: Human-readable intent, for the debug log.
+        query: The frames only read. They are not recorded as a command, since
+            a later command timestamp ends the trust in the last LAN read.
 
     Returns:
         True when the publish succeeded — the caller must then do nothing else.
@@ -137,7 +140,8 @@ async def async_send_frames(
     if not sent:
         return False
 
-    _record_send(coordinator, device_id)
+    if not query:
+        _record_send(coordinator, device_id)
     _LOGGER.debug(
         "Govee MQTT raw: %s %s via ptReal passthrough (%s)",
         device_id,
