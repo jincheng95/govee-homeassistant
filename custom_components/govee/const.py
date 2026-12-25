@@ -440,8 +440,8 @@ TOGGLE_LEFT_SIDE: Final = "leftSideSwitch"
 TOGGLE_RIGHT_SIDE: Final = "rightSideSwitch"
 # SKUs whose DreamView switch follows the light's own ``aa 05 <mode>`` report
 # (issue #213: the H66A0 kept HA's optimistic ON while the app ran another
-# mode). Add a model only once a capture confirms its report.
-DREAMVIEW_STATE_FROM_FRAMES_SKUS: Final = frozenset({"H66A0", "H6099"})
+# mode). Add a model only once a capture confirms its report (H605C: #382).
+DREAMVIEW_STATE_FROM_FRAMES_SKUS: Final = frozenset({"H66A0", "H6099", "H605C"})
 
 # Lights whose ``aa 05`` mode report in the AWS IoT push sets their scene / DIY
 # state (#337, PR #365): a scene or DIY started in the Govee app then shows in
@@ -508,10 +508,11 @@ DEFAULT_BLE_ONLY_DEVICES: Final = ""
 BLE_ONLY_SKU: Final = "H6604"
 # Only colour and video mode have been verified on hardware; not power/brightness.
 BLE_COLOR_VIDEO_ONLY_SKUS: Final = frozenset({"H6604"})
-# SKUs whose BLE advertisement never changes. Home Assistant only calls back when
+# SKUs whose BLE advertisement never changes, or (H6076) changes only with the
+# power state. Home Assistant only calls back when
 # advertisement data changes, so for these, scanner presence (not callback age)
 # decides whether BLE is still reachable.
-BLE_STATIC_ADVERT_SKUS: Final = frozenset({"H6008", "H6604"})
+BLE_STATIC_ADVERT_SKUS: Final = frozenset({"H6008", "H6076", "H6604"})
 DEFAULT_WATER_DETECTOR_POLL_INTERVAL: Final = 120  # seconds (2 minutes)
 # Probe thermometers are pull devices, so this interval is the entire
 # update rate while cooking. 30 s keeps a roast legible without hammering
@@ -766,6 +767,11 @@ LAN_STALE_SECONDS: Final = 90
 # a device is stale once its last read is older than this many current poll
 # intervals (1.5 tolerates one missed read, as 90s does at the 60s default).
 LAN_STALE_POLL_FACTOR: Final = 1.5
+# How long (seconds) after a device's last LAN read a cloud power value which that
+# read contradicted is still ignored while the cloud keeps repeating it (#345).
+# Covers a run of missed LAN reads; after that the cloud is trusted again, so a
+# light that left LAN for good cannot hold an old state forever.
+LAN_CONTRADICTED_CLOUD_HOLD_SECONDS: Final = 1800
 # Time-to-live (seconds) for a scan MAC↔IP correlation. A devStatus read is only
 # applied for an IP whose correlation is fresher than this, guarding against
 # DHCP IP reassignment mis-routing a read to the wrong device. Kept at or above
@@ -803,8 +809,9 @@ FRAME_DREAMVIEW_SKUS: Final = frozenset({"H6099"})
 # SKUs that advertise ``dreamViewToggle`` but ignore it: Govee answers HTTP 200
 # and the light never enters screen sync (issue #213). The REST toggle is
 # skipped for them, so DreamView ON goes straight to the video-mode frame over
-# AWS IoT and OFF restores the last colour. Unverified on hardware.
-PTREAL_DREAMVIEW_SKUS: Final = frozenset({"H66A0", "H6099"})
+# AWS IoT and OFF restores the last colour. Unverified on hardware, except the
+# H605C's ON frames (#382): Govee rejects its toggle, which carries no sync mode.
+PTREAL_DREAMVIEW_SKUS: Final = frozenset({"H66A0", "H6099", "H605C"})
 
 # SKUs that accept ``dreamViewToggle`` OFF over REST (HTTP 200) but stay in
 # video mode: diagnostics for the H605B showed an MQTT op frame (``aa 05 00``)

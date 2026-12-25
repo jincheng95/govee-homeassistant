@@ -132,6 +132,7 @@ from .const import (
     IOT_RELOGIN_MIN_INTERVAL,
     KEY_IOT_CREDENTIALS,
     KEY_IOT_LOGIN_FAILED,
+    LAN_CONTRADICTED_CLOUD_HOLD_SECONDS,
     LAN_CORRELATION_TTL_SECONDS,
     LAN_PTREAL_EXCLUDED_SKUS,
     LAN_READ_MISS_DEMOTE_THRESHOLD,
@@ -221,7 +222,7 @@ from .models import (
     TransportHealth,
     TransportKind,
 )
-from .models.state import _coerce_int
+from .models.state import _coerce_int, mode_report
 from .models.transport import TRANSPORT_KINDS
 from .transport_health import TransportHealthTracker
 from .models.commands import (
@@ -248,6 +249,7 @@ from .api.ble_packet import (
     LIGHT_ZONE_MAIN,
     LIGHT_ZONE_RING,
     build_light_zone_ptreal,
+    parse_video_frame,
     build_bottom_brightness_ptreal,
     build_bottom_color_temp_ptreal,
     build_packet,
@@ -774,6 +776,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         self._segment_colors: dict[str, dict[int, tuple[int, int, int]]] = {}
         # DreamView sync mode chosen per device (#241), restored by its select.
         self._dreamview_sync_modes: dict[str, str] = {}
+        # Video settings bytes the light last reported, sent back with a mode
+        # change so the user's app settings survive it (#382).
+        self._video_settings: dict[str, bytes] = {}
 
         # Track rate limit state to avoid spamming repair issues
         self._rate_limited: bool = False
@@ -976,6 +981,11 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # poll, and promoted back on their first reply instead of waiting for
         # the next rescan (#361).
         self._lan_demoted: dict[str, LanDeviceInfo] = {}
+        # Power value the cloud last reported per device, and the one a LAN read
+        # has since contradicted. The cloud can repeat a stale value for hours
+        # (#345).
+        self._cloud_power: dict[str, bool] = {}
+        self._lan_contradicted_power: dict[str, bool] = {}
         # Consecutive LAN write-confirm failures (value mismatch / no reply) per
         # device. Drives WRITE suppression only — never transport health, which
         # is read-driven — so a device that reports a write late never flaps the
@@ -1491,6 +1501,33 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         be relayed through the gateway (issue #135).
         """
         return self._gateway_routes.get(device_id)
+
+    def is_gateway(self, device_id: str) -> bool:
+        """Whether the ID is a gateway that some device is reached through."""
+        return self._gateway(device_id) is not None
+
+    def _gateway(self, gateway_id: str) -> dict[str, str] | None:
+        """The ``{device, sku, topic}`` of a gateway, by its own device ID."""
+        return next((route for route in self._gateway_routes.values() if route.get("device") == gateway_id), None)
+
+    def _status_query_target(self, device_id: str) -> str:
+        """The device a user's status query goes to: the gateway when only that has a topic (#353)."""
+        if self._device_topics.get(device_id):
+            return device_id
+        route = self._gateway_routes.get(device_id)
+        return (route.get("device") if route is not None else None) or device_id
+
+    def _gateway_topic(self, gateway_id: str) -> str | None:
+        """The topic to ask a gateway at; None if the ID is no gateway."""
+        gateway = self._gateway(gateway_id)
+        return None if gateway is None else self._device_topics.get(gateway_id) or gateway.get("topic")
+
+    def _status_query_sku(self, target: str) -> str | None:
+        """SKU of a queried device or gateway."""
+        device = self._devices.get(target)
+        if device is not None:
+            return device.sku
+        return (self._gateway(target) or {}).get("sku")
 
     def consume_button_press(self, device_id: str) -> bool:
         """Consume one pending button press for device_id. Returns True if consumed."""
@@ -2058,6 +2095,48 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         age = (datetime.now(timezone.utc) - health.last_read_ts).total_seconds()
         return age < 2 * poll_seconds
 
+    def _note_cloud_power(self, device_id: str, state: GoveeDeviceState) -> None:
+        """Remember the power the cloud poll reported, before any local override.
+
+        A changed value is news, so it ends the distrust a LAN read put on the
+        previous one. An offline reply carries no real power value.
+        """
+        if not state.online:
+            return
+        self._cloud_power[device_id] = state.power_state
+        if self._lan_contradicted_power.get(device_id) != state.power_state:
+            self._lan_contradicted_power.pop(device_id, None)
+
+    def _note_lan_power(self, device_id: str, power_on: bool | None) -> None:
+        """Record whether the device's own LAN answer contradicts the cloud's power."""
+        if power_on is None:
+            return
+        cloud_power = self._cloud_power.get(device_id)
+        if cloud_power is not None and cloud_power != power_on:
+            self._lan_contradicted_power[device_id] = cloud_power
+        else:
+            self._lan_contradicted_power.pop(device_id, None)
+
+    def _cloud_power_is_contradicted(self, device_id: str, cloud_power: bool) -> bool:
+        """Return ``True`` when the cloud only repeats a power value LAN disproved (#345).
+
+        One missed LAN read is enough to age the last one past
+        :meth:`_lan_read_is_fresh`, and the stale cloud value would then turn the
+        light back on. Not trusted once a command went out after that read (the
+        cloud may be reporting that it failed), nor beyond
+        ``LAN_CONTRADICTED_CLOUD_HOLD_SECONDS``.
+        """
+        if self._lan_contradicted_power.get(device_id) != cloud_power:
+            return False
+        health = self._transport.get(device_id, "lan")
+        if health is None or health.last_read_ts is None:
+            return False
+        sent = self.device_last_command_sent(device_id)
+        if sent is not None and sent > health.last_read_ts:
+            return False
+        age = (datetime.now(timezone.utc) - health.last_read_ts).total_seconds()
+        return age < LAN_CONTRADICTED_CLOUD_HOLD_SECONDS
+
     def _apply_lan_read(self, device_id: str, status: LanDevStatus, *, notify: bool = True) -> None:
         """Overlay a parsed LAN ``devStatus`` onto a device's existing state.
 
@@ -2114,6 +2193,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # leaves it active instead of demoting it to stale_lan.
         self._record_transport_success(device_id, "lan")
         self._transport.record_read(device_id, "lan")
+        self._note_lan_power(device_id, status.on)
         # NOTE: a confirmed inbound READ proves the transport is alive (recorded
         # above) but says nothing about whether WRITES land, so it must NOT reset
         # the write-miss streak — only a confirmed write
@@ -4356,11 +4436,10 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         """
         census: list[dict[str, Any]] = []
         for device_id, strikes in self._status_query_strikes.items():
-            device = self._devices.get(device_id)
             census.append(
                 {
                     "device_id": device_id,
-                    "sku": device.sku if device else None,
+                    "sku": self._status_query_sku(device_id),
                     "strikes": strikes,
                     "quarantined": device_id in self._status_query_quarantine,
                 }
@@ -4768,6 +4847,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         # replaces HA's optimistic DreamView flag (issue #213).
         if device is not None and device.sku.upper() in DREAMVIEW_STATE_FROM_FRAMES_SKUS and device.supports_dreamview:
             state.update_dreamview_from_frames(self._op_frames_from(state_data))
+        sync_mode_changed = device is not None and self._apply_video_frame(
+            device_id, device.sku, self._op_frames_from(state_data), keep_mode=self._in_optimistic_grace(before)
+        )
         # Fork: lights that report their sleep / wake-up / timer settings.
         if device is not None:
             apply_schedule_report(self, device, self._op_frames_from(state_data))
@@ -4843,7 +4925,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         self._transport.record_read(device_id, "mqtt")
 
         # Update coordinator data and notify HA — only if something changed.
-        if state != before:
+        if state != before or sync_mode_changed:
             self.async_set_updated_data(self._states)
 
         _LOGGER.debug(
@@ -5065,8 +5147,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         strikes = self._status_query_strikes.get(device_id, 0) + 1
         self._status_query_strikes[device_id] = strikes
         device = self._devices.get(device_id)
-        label = f"{device.name} ({device.sku})" if device else device_id
-        self._status_query_unanswered_skus.add(device.sku if device else device_id)
+        sku = self._status_query_sku(device_id)
+        label = f"{device.name if device else 'gateway'} ({sku})" if sku else device_id
+        self._status_query_unanswered_skus.add(sku or device_id)
         if len(self._status_query_unanswered_skus) >= MQTT_STATUS_QUERY_ACCOUNT_REFUSAL_SKUS:
             # Different models in a row and none answered: the account, not
             # a device. Quarantining would only work through every device.
@@ -5218,24 +5301,27 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         The same devices the sweep queries (``_mqtt_status_poll_targets``): MQTT
         up, a topic known, not a group, the SKU not excluded and the device not
         quarantined (#195), and AWS IoT not refusing status queries for the
-        whole account (#259).
+        whole account (#259). A gateway, or a device that has only its gateway's
+        topic, qualifies through the gateway (#353); the sweep leaves those out.
         """
         client = self._mqtt_client
+        if client is None or not client.connected or self._status_queries_refused:
+            return False
+        target = self._status_query_target(device_id)
+        if target != device_id or target not in self._devices:
+            return bool(self._gateway_topic(target)) and target not in self._status_query_quarantine
         device = self._devices.get(device_id)
         return (
-            client is not None
-            and client.connected
-            and device is not None
+            device is not None
             and not device.is_group
             and device.sku not in MQTT_STATUS_QUERY_EXCLUDED_SKUS
             and bool(self._device_topics.get(device_id))
             and device_id not in self._status_query_quarantine
-            and not self._status_queries_refused
         )
 
     def status_query_throttled(self, device_id: str) -> bool:
         """Whether the device had a status query less than REQUEST_STATUS_MIN_INTERVAL ago."""
-        last = self._status_request_last.get(device_id)
+        last = self._status_request_last.get(self._status_query_target(device_id))
         return last is not None and time.monotonic() - last < REQUEST_STATUS_MIN_INTERVAL
 
     async def async_request_status(self, device_id: str, *, user: bool = False) -> bool:
@@ -5248,6 +5334,10 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         charged to the device that caused it (#195) and the account sees at
         most one query a second. A device gets at most one query per
         REQUEST_STATUS_MIN_INTERVAL, whichever caller sent the last.
+
+        A gateway, or a device with only its gateway's topic, is asked at the
+        gateway's topic, and only for the user (#353): whether AWS IoT lets the
+        account publish there is unknown, and a refusal drops the session.
 
         Args:
             device_id: The device to query.
@@ -5266,10 +5356,15 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             client = self._mqtt_client
             if client is None or not self.status_query_possible(device_id) or self.status_query_throttled(device_id):
                 return False
-            self._status_request_last[device_id] = time.monotonic()
-            self._status_query_in_flight = device_id
+            target = self._status_query_target(device_id)
+            at_gateway = target != device_id or target not in self._devices
+            if at_gateway and not user:
+                return False
+            topic = self._gateway_topic(target) if at_gateway else self._device_topics[target]
+            self._status_request_last[target] = time.monotonic()
+            self._status_query_in_flight = target
             try:
-                await client.async_publish_status_query(self._device_topics[device_id])
+                await client.async_publish_status_query(topic)
                 self._count_mqtt_status_query(device_id)
                 await asyncio.sleep(MQTT_STATUS_QUERY_SPACING)
                 if client.connected:
@@ -5278,7 +5373,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                 # Fork: raw settings reads ride the same request, in flight.
                 await async_query_raw_settings_on_request(self, device_id, user=user)
             finally:
-                if self._status_query_in_flight == device_id:
+                if self._status_query_in_flight == target:
                     self._status_query_in_flight = None
             return True
 
@@ -5901,6 +5996,8 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             if device.mqtt_outlet_count:
                 self._apply_outlet_mask(device, state, self._raw_power_switch_value(device_id))
 
+            self._note_cloud_power(device_id, state)
+
             # Preserve optimistic state fields that API doesn't reliably return.
             # Clear them when device is turned off (no longer active).
             existing_state = self._states.get(device_id)
@@ -5922,9 +6019,13 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
                     state.brightness = existing_state.brightness
                     state.source = "optimistic"
                     state.last_optimistic_update = existing_state.last_optimistic_update
-                elif existing_state.power_state != state.power_state and self._lan_read_is_fresh(device_id):
+                elif existing_state.power_state != state.power_state and (
+                    self._lan_read_is_fresh(device_id)
+                    or self._cloud_power_is_contradicted(device_id, state.power_state)
+                ):
                     # The device itself answered over LAN within the last two
-                    # polls; the cloud's power report lags it after a change and
+                    # polls, or the cloud repeats a value a LAN read already
+                    # disproved; the cloud's power report lags the device and
                     # would flip the light back on for minutes (#345).
                     _LOGGER.debug(
                         "Keeping LAN power for %s over the cloud poll (API=%s LAN=%s)",
@@ -8324,6 +8425,29 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
         """Remember the sync mode the next DreamView ON sends, without sending (#241)."""
         self._dreamview_sync_modes[device_id] = sync_mode
 
+    def _apply_video_frame(self, device_id: str, sku: str, frames: list[bytes], *, keep_mode: bool) -> bool:
+        """Follow the sync mode a light reports, and keep its video settings (#382).
+
+        Args:
+            device_id: Device identifier.
+            sku: Device model.
+            frames: Decoded frames of the push.
+            keep_mode: A command was just sent, so the report may still name
+                the mode before it.
+
+        Returns:
+            True if the sync mode changed.
+        """
+        report = mode_report(frames)
+        video = parse_video_frame(sku, report) if report is not None else None
+        if video is None:
+            return False
+        mode, self._video_settings[device_id] = video
+        if keep_mode or mode is None or mode == self._dreamview_sync_modes.get(device_id):
+            return False
+        self._dreamview_sync_modes[device_id] = mode
+        return True
+
     async def async_set_dreamview_sync_mode(self, device_id: str, sync_mode: str) -> bool:
         """Choose the DreamView sync mode; resend DreamView ON when it is on (#241).
 
@@ -8432,7 +8556,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
             return False
 
         success = await self._ble_manager.async_send_dreamview(
-            device_id, device.sku, self._dreamview_sync_modes.get(device_id)
+            device_id, device.sku, self._dreamview_sync_modes.get(device_id), self._video_settings.get(device_id)
         )
 
         if success:
